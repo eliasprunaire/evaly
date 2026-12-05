@@ -120,6 +120,18 @@ class ReleaseTests(unittest.TestCase):
                 reboot_from_stable = release.decision(
                     repo, docs1_sha, base=docs1_sha, pre_release='alpha.1',
                     bootstrap_pre_release=True, base_version='0.45.0')
+                downgrade_alpha = release.decision(
+                    repo, docs1_sha, base=docs1_sha, pre_release='alpha.1',
+                    bootstrap_pre_release=True, base_version='0.45.0-alpha.2')
+                downgrade_numeric = release.decision(
+                    repo, docs1_sha, base=docs1_sha, pre_release='alpha.2',
+                    bootstrap_pre_release=True, base_version='0.45.0-alpha.10')
+                upgrade_numeric = release.decision(
+                    repo, docs1_sha, base=docs1_sha, pre_release='alpha.10',
+                    bootstrap_pre_release=True, base_version='0.45.0-alpha.2')
+                downgrade_beta = release.decision(
+                    repo, docs1_sha, base=docs1_sha, pre_release='alpha.9',
+                    bootstrap_pre_release=True, base_version='0.45.0-beta.1')
 
             self.assertEqual('0.45.0-alpha.1', boot['version'])
             self.assertIsNone(docs_only['version'])
@@ -128,6 +140,10 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual('0.45.0-alpha.2', reboot_alpha2['version'])
             self.assertEqual('0.46.0-alpha.1', reboot_same_alpha['version'])
             self.assertEqual('0.46.0-alpha.1', reboot_from_stable['version'])
+            self.assertEqual('0.46.0-alpha.1', downgrade_alpha['version'])
+            self.assertEqual('0.46.0-alpha.2', downgrade_numeric['version'])
+            self.assertEqual('0.45.0-alpha.10', upgrade_numeric['version'])
+            self.assertEqual('0.46.0-alpha.9', downgrade_beta['version'])
 
     def test_explicit_bootstrap_can_create_first_alpha_without_product_commit(self):
         with patch.object(release, 'git', side_effect=['a' * 40, 'b' * 40, 'b' * 40]), \
@@ -193,6 +209,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('evaly/release-receipt', release_doc)
         self.assertIn('receipt_version', workflow)
         self.assertIn('--base-version', workflow)
+        self.assertIn(
+            "if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.eligible == 'true' && needs.deploy.result == 'success' }}",
+            workflow,
+        )
+        self.assertNotIn("needs.deploy.result == 'skipped'", workflow)
 
     def test_env_example_matches_the_variables_read_by_the_code(self):
         import os

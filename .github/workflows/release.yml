@@ -264,7 +264,7 @@ jobs:
 
   record-receipt:
     needs: [prepare, deploy]
-    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.eligible == 'true' && (needs.deploy.result == 'success' || (needs.deploy.result == 'skipped' && vars.BENCHMARK_DEPLOY_ENABLED != 'true')) }}
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.eligible == 'true' && needs.deploy.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       statuses: write

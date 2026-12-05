@@ -116,6 +116,14 @@ def _core_key(version):
     return tuple(int(part) for part in _core_version(version).split('.'))
 
 
+def _semver_key(version):
+    core = _core_key(version)
+    _, _, pre = version.split('+', 1)[0].partition('-')
+    if not pre:
+        return core, ((2, ''),)
+    return core, tuple((0, int(item)) if item.isdigit() else (1, item) for item in pre.split('.'))
+
+
 def _fold_version(start_version, commit_messages):
     current = _core_version(start_version)
     for subject, body in commit_messages:
@@ -148,10 +156,7 @@ def decision(repo, head, base=None, pre_release=None, bootstrap_pre_release=Fals
         floor = _fold_version(base_version, base_messages)
         if _core_key(floor) > _core_key(current):
             current = floor
-        if (
-            with_pre_release(current, pre_release) == base_version
-            or ('-' not in base_version and bool(pre_release) and current == _core_version(base_version))
-        ):
+        if _semver_key(with_pre_release(current, pre_release)) <= _semver_key(base_version):
             current = bump(current, level)
     version = with_pre_release(current, pre_release)
     return {'base': base_commit, 'head': head, 'level': level, 'version': version}
