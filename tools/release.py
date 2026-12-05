@@ -1,4 +1,4 @@
-"""Calculer la prochaine version produit depuis les commits Conventional Commits."""
+"""Calculer la prochaine version produit depuis les commits Conventional Commits sans tags Git."""
 import argparse
 import json
 import re
@@ -13,10 +13,20 @@ SEMVER = re.compile(
     rf'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')
 PRE_RELEASE = re.compile(rf'^{SEMVER_IDENTIFIER}(?:\.{SEMVER_IDENTIFIER})*$')
 COMMIT = re.compile(r'^(?P<kind>[a-z]+)(?:\((?P<scope>[^)]*)\))?(?P<breaking>!)?:\s')
+# Ancre historique correspondant au dernier jalon taggé v0.44.12-alpha ; aucun nouveau tag n'est lu ni créé.
+VERSION_ANCHOR_SHA = '8916fd524fe4491058c436025c143a737e7cf876'
+VERSION_ANCHOR = '0.44.12'
 
 
 def git(repo, *arguments):
     return subprocess.check_output(['git', '-C', str(repo), *arguments], text=True).strip()
+
+
+def _is_ancestor(repo, ancestor, descendant):
+    return subprocess.run(
+        ['git', '-C', str(repo), 'merge-base', '--is-ancestor', ancestor, descendant],
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
 
 
 def classify(subject, body=''):
@@ -51,8 +61,8 @@ def with_pre_release(version, suffix):
     return f'{version}-{suffix}'
 
 
-def next_level(messages):
-    levels = {classify(subject, body) for subject, body in messages}
+def next_level(messages_list):
+    levels = {classify(subject, body) for subject, body in messages_list}
     if 'breaking' in levels:
         return 'breaking'
     if 'minor' in levels:
@@ -62,13 +72,15 @@ def next_level(messages):
     return None
 
 
-def messages(repo, base, head):
-    raw = subprocess.check_output(
-        ['git', '-C', str(repo), 'log', '--no-merges', '--format=%s%x00%b%x1e', f'{base}..{head}'],
-        text=True)
+def messages(repo, base, head, *, reverse=False):
+    args = ['git', '-C', str(repo), 'log', '--no-merges']
+    if reverse:
+        args.append('--reverse')
+    args.extend(['--format=%s%x00%b%x1e', f'{base}..{head}'])
+    raw = subprocess.check_output(args, text=True)
     result = []
     for entry in raw.split('\x1e'):
-        fields = entry.rstrip('\n').split('\x00', 1)
+        fields = entry.strip('\r\n').split('\x00', 1)
         if len(fields) == 2 and fields[0]:
             result.append((fields[0], fields[1]))
     return result
@@ -83,46 +95,29 @@ def source_version(repo, head):
     return match[1]
 
 
-def latest_tag(repo, head):
-    candidates = []
-    for tag in git(repo, 'tag', '--list', 'v*').splitlines():
-        if not tag.startswith('v') or SEMVER.fullmatch(tag[1:]) is None:
-            continue
-        if subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', tag, head]).returncode == 0:
-            core = tag[1:].split('+', 1)[0].split('-', 1)[0]
-            candidates.append((tuple(int(part) for part in core.split('.')), tag))
-    return max(candidates)[1] if candidates else None
-
-
-def tag_at(repo, head):
-    tags = []
-    for tag in git(repo, 'tag', '--points-at', head).splitlines():
-        if tag.startswith('v') and SEMVER.fullmatch(tag[1:]):
-            tags.append(tag)
-    if len(tags) > 1:
-        raise ValueError('Plusieurs tags SemVer sur le même commit')
-    return tags[0] if tags else None
-
-
 def decision(repo, head, base=None, pre_release=None, bootstrap_pre_release=False):
     repo = Path(repo).resolve()
     if bootstrap_pre_release and not pre_release:
         raise ValueError('L’amorçage de préversion exige un suffixe explicite')
     head = git(repo, 'rev-parse', head + '^{commit}')
-    exact_tag = tag_at(repo, head)
-    if exact_tag:
-        return {'base': exact_tag, 'head': head, 'level': 'existing', 'version': exact_tag[1:]}
-    tag = latest_tag(repo, head)
-    if tag:
-        base_commit, current = tag, tag[1:]
-    else:
-        base_commit = base or git(repo, 'rev-parse', head + '^')
-        base_commit = git(repo, 'rev-parse', base_commit + '^{commit}')
-        current = source_version(repo, head)
+    base_commit = base or git(repo, 'rev-parse', head + '^')
+    base_commit = git(repo, 'rev-parse', base_commit + '^{commit}')
     level = next_level(messages(repo, base_commit, head))
     if level is None and bootstrap_pre_release:
         level = 'minor'
-    version = None if level is None else with_pre_release(bump(current, level), pre_release)
+    if level is None:
+        return {'base': base_commit, 'head': head, 'level': None, 'version': None}
+    if _is_ancestor(repo, VERSION_ANCHOR_SHA, head):
+        current = VERSION_ANCHOR
+        for subject, body in messages(repo, VERSION_ANCHOR_SHA, head, reverse=True):
+            commit_level = classify(subject, body)
+            if commit_level is not None:
+                current = bump(current, commit_level)
+        if current == VERSION_ANCHOR:
+            current = bump(current, level)
+    else:
+        current = bump(source_version(repo, head), level)
+    version = with_pre_release(current, pre_release)
     return {'base': base_commit, 'head': head, 'level': level, 'version': version}
 
 

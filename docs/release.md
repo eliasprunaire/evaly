@@ -2,18 +2,18 @@
 
 ## Règle de version
 
-`tools/release.py` lit les Conventional Commits depuis la dernière release SemVer atteignable, ou depuis le commit précédent lors de l’amorçage sans tag :
+`tools/release.py` lit les Conventional Commits depuis l’ancre de versionnement sur `main` (sans créer ni exiger de nouveaux tags Git) :
 
 - `feat` produit ou rupture sous `0.x` : `MINOR`, avec `PATCH` remis à zéro ;
 - `fix`, `refactor` et `perf` : `PATCH` ;
 - `docs`, `test`, `chore`, `ci`, `style`, ainsi que les scopes `ci`, et autres types : aucune release ;
 - `!` ou `BREAKING CHANGE:` : rupture ; `MAJOR` à partir de `1.0.0`.
 
-La version calculée est passée au constructeur, injectée dans `benchmark.VERSION` et `release.json`, puis utilisée pour le tag et la release GitHub. Une préversion avec un suffixe comme `alpha.N` est demandée par l’entrée `pre_release` du déclenchement manuel ou par la variable `BENCHMARK_PRE_RELEASE`; elle est publiée avec le marqueur GitHub prerelease. Le même commit et la même version ne peuvent créer deux releases : la concurrence est sérialisée, un tag existant pour un autre commit arrête le workflow et une release partielle est vérifiée puis complétée sans écraser une divergence.
+La version calculée est passée au constructeur, injectée dans `benchmark.VERSION` et `release.json`, sans création de tag Git ni de GitHub Release publique. Une préversion avec un suffixe comme `alpha.N` est demandée par l’entrée `pre_release` du déclenchement manuel ou par la variable `BENCHMARK_PRE_RELEASE`. Le même commit produit toujours la même version et le même artefact : la concurrence est sérialisée et `SHA256SUMS` scelle `benchmark-runtime.tar.gz`, `build-receipt.json` et `release-decision.json` dans le lot Actions transmis directement à `deploy`.
 
 ## Preuves
 
-La CI PR exécute les tests, valide la syntaxe des workflows, construit deux fois le runtime et compare les octets. La release produit un lot Actions puis attache le premier artefact validé à la release avec `release-decision.json`, `build-receipt.json` et `SHA256SUMS`. Le service de déploiement vérifie ensuite la provenance, l’intégrité et la santé de la version livrée.
+La CI PR exécute les tests, valide la syntaxe des workflows, construit deux fois le runtime et compare les octets. La chaîne de livraison produit un lot Actions vérifié contenant `benchmark-runtime.tar.gz`, `release-decision.json`, `build-receipt.json` et `SHA256SUMS`. Le service de déploiement vérifie ensuite la provenance, l’intégrité et la santé de la version livrée.
 
 ## Exploitation active
 

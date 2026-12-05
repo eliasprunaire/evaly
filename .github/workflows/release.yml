@@ -32,7 +32,6 @@ jobs:
       eligible: ${{ steps.version.outputs.eligible }}
       source_sha: ${{ steps.source.outputs.source_sha }}
       version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Récupérer main sans identifiants persistants
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,7 +86,6 @@ jobs:
           fi
           echo "eligible=true" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
       - name: Construire deux fois et promouvoir le premier artefact
         if: steps.version.outputs.eligible == 'true'
@@ -115,7 +113,7 @@ jobs:
         if: steps.version.outputs.eligible == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bench-x-release-${{ steps.version.outputs.tag }}
+          name: bench-x-release-${{ steps.version.outputs.version }}
           if-no-files-found: error
           retention-days: 7
           path: |
@@ -124,80 +122,9 @@ jobs:
             ${{ runner.temp }}/release-decision.json
             ${{ runner.temp }}/SHA256SUMS
 
-  release:
-    needs: prepare
-    if: ${{ needs.prepare.outputs.eligible == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Récupérer les références Git sans identifiants persistants
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Récupérer le lot validé
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: bench-x-release-${{ needs.prepare.outputs.tag }}
-          path: release-bundle
-
-      - name: Créer ou reprendre la release sans réécrire le tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          cd release-bundle
-          if git ls-remote --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
-            test "$(git rev-list -n1 "$TAG")" = "$SOURCE_SHA"
-          fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            target="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)"
-            prerelease="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)"
-            test "$target" = "$SOURCE_SHA" || test "$target" = "$TAG"
-            case "$VERSION" in
-              *-*) test "$prerelease" = true ;;
-              *) test "$prerelease" = false ;;
-            esac
-          else
-            flags=()
-            case "$VERSION" in *-*) flags+=(--prerelease);; esac
-            notes="$(printf 'Evaly %s\n\nCommit source: %s\nLa provenance est vérifiée par le constructeur et le contrôleur.\n' "$VERSION" "$SOURCE_SHA")"
-            gh release create "$TAG" benchmark-runtime.tar.gz build-receipt.json release-decision.json SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "$TAG" \
-              --notes "$notes" "${flags[@]}"
-          fi
-
-      - name: Vérifier ou compléter chaque asset sans écraser une divergence
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          set -euo pipefail
-          cd release-bundle
-          remote_dir="$RUNNER_TEMP/release-assets"
-          mkdir -p "$remote_dir"
-          for name in benchmark-runtime.tar.gz build-receipt.json release-decision.json SHA256SUMS; do
-            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
-              rm -rf "$remote_dir/$name"
-              mkdir -p "$remote_dir/$name"
-              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$remote_dir/$name"
-              cmp "$name" "$remote_dir/$name/$name"
-            else
-              gh release upload "$TAG" "$name" --repo "$GITHUB_REPOSITORY"
-            fi
-          done
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish,assets,isPrerelease
-
   deploy:
-    needs: [prepare, release]
-    if: ${{ needs.release.result == 'success' && vars.BENCHMARK_DEPLOY_ENABLED == 'true' }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.eligible == 'true' && vars.BENCHMARK_DEPLOY_ENABLED == 'true' }}
     runs-on: [bench-deploy]
     environment:
       name: production
@@ -215,7 +142,7 @@ jobs:
       - name: Télécharger exactement les assets de la release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: bench-x-release-${{ needs.prepare.outputs.tag }}
+          name: bench-x-release-${{ needs.prepare.outputs.version }}
           path: release-bundle
 
       - name: Vérifier l’artefact validé avant transfert
@@ -234,7 +161,6 @@ jobs:
       - name: Soumettre la transaction au contrôleur
         env:
           SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
-          TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
         run: |
