@@ -28,10 +28,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      statuses: read
     outputs:
       eligible: ${{ steps.version.outputs.eligible }}
       source_sha: ${{ steps.source.outputs.source_sha }}
       version: ${{ steps.version.outputs.version }}
+      artifact_sha256: ${{ steps.build.outputs.artifact_sha256 }}
     steps:
       - name: Récupérer main sans identifiants persistants
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,15 +63,32 @@ jobs:
       - name: Déterminer la version unique
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
           BEFORE_SHA: ${{ github.event.before }}
           INPUT_PRE_RELEASE: ${{ inputs.pre_release || '' }}
           DEFAULT_PRE_RELEASE: ${{ vars.BENCHMARK_PRE_RELEASE || '' }}
         run: |
           set -euo pipefail
-          base="$BEFORE_SHA"
-          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-            base="$(git rev-parse "$SOURCE_SHA^")"
+          anchor="$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c \
+            'from tools.release import VERSION_ANCHOR_SHA; print(VERSION_ANCHOR_SHA)')"
+          if git merge-base --is-ancestor "$anchor" "$SOURCE_SHA"; then
+            base="$anchor"
+            commits="$(git rev-list --first-parent "${anchor}..${SOURCE_SHA}")"
+            for sha in $commits; do
+              found="$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/status?per_page=100" \
+                --jq '[.statuses[] | select(.context == "evaly/release-receipt" and .state == "success")] | length > 0')"
+              case "$found" in
+                true) base="$sha"; break ;;
+                false) ;;
+                *) echo "Réponse inattendue pour evaly/release-receipt sur $sha: $found" >&2; exit 1 ;;
+              esac
+            done
+          else
+            base="$BEFORE_SHA"
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              base="$(git rev-parse "$SOURCE_SHA^")"
+            fi
           fi
           pre_release="$INPUT_PRE_RELEASE"
           if [ -z "$pre_release" ]; then pre_release="$DEFAULT_PRE_RELEASE"; fi
@@ -88,6 +107,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Construire deux fois et promouvoir le premier artefact
+        id: build
         if: steps.version.outputs.eligible == 'true'
         env:
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
@@ -102,10 +122,12 @@ jobs:
           uv run --with-requirements benchmark/requirements-runtime.lock --python 3.14.7 python tools/build_runtime.py \
             --source "$SOURCE_SHA" --version "$VERSION" --output "$second" > /dev/null
           cmp "$first" "$second"
-          test "$(sha256sum "$first" | cut -d' ' -f1)" = "$(uv run --with-requirements benchmark/requirements-runtime.lock --python 3.14.7 python -c \
+          artifact_sha256="$(sha256sum "$first" | cut -d' ' -f1)"
+          test "$artifact_sha256" = "$(uv run --with-requirements benchmark/requirements-runtime.lock --python 3.14.7 python -c \
             'import json,sys; print(json.load(open(sys.argv[1]))["artifact_sha256"])' "$receipt")"
+          echo "artifact_sha256=$artifact_sha256" >> "$GITHUB_OUTPUT"
           cp release-decision.json "$RUNNER_TEMP/release-decision.json"
-          printf '%s  %s\n' "$(sha256sum "$first" | cut -d' ' -f1)" benchmark-runtime.tar.gz > "$RUNNER_TEMP/SHA256SUMS"
+          printf '%s  %s\n' "$artifact_sha256" benchmark-runtime.tar.gz > "$RUNNER_TEMP/SHA256SUMS"
           printf '%s  %s\n' "$(sha256sum "$receipt" | cut -d' ' -f1)" build-receipt.json >> "$RUNNER_TEMP/SHA256SUMS"
           printf '%s  %s\n' "$(sha256sum release-decision.json | cut -d' ' -f1)" release-decision.json >> "$RUNNER_TEMP/SHA256SUMS"
 
@@ -235,3 +257,28 @@ jobs:
           assert value['artifact_sha256'] == json.load(open('release-bundle/build-receipt.json'))['artifact_sha256']
           PY
           cat deployment-receipt.json >> "$GITHUB_STEP_SUMMARY"
+
+  record-receipt:
+    needs: [prepare, deploy]
+    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.eligible == 'true' && (needs.deploy.result == 'success' || (needs.deploy.result == 'skipped' && vars.BENCHMARK_DEPLOY_ENABLED != 'true')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Enregistrer le statut de livraison sans tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARTIFACT_SHA256: ${{ needs.prepare.outputs.artifact_sha256 }}
+        run: |
+          set -euo pipefail
+          test -n "$SOURCE_SHA"
+          test -n "$VERSION"
+          test -n "$ARTIFACT_SHA256"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SOURCE_SHA" \
+            -X POST \
+            -f state=success \
+            -f context=evaly/release-receipt \
+            -f description="Evaly $VERSION (${ARTIFACT_SHA256:0:12})" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null

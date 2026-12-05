@@ -51,9 +51,9 @@ Les commits suivent Conventional Commits. Leur message détermine si une release
 | Message | Effet de release |
 |---|---|
 | `feat: ...` | niveau mineur |
-| `fix: ...` | niveau correctif |
+| `fix: ...`, `refactor: ...`, `perf: ...` | niveau correctif |
 | `type!: ...` ou `BREAKING CHANGE:` | rupture ; niveau mineur tant que le projet reste en `0.x` |
-| `docs`, `test`, `chore`, `ci`, `style`, `refactor` | aucune release |
+| `docs`, `test`, `chore`, `ci`, `style` | aucune release |
 | scope `(ci)` | aucune release, quel que soit le type |
 
 Exemples :
@@ -111,21 +111,22 @@ Si la branche contient des commits intermédiaires ou des messages non conformes
 
 La fusion appartient exclusivement au mainteneur du dépôt. Un contributeur prépare la PR et répond à la revue, mais ne fusionne pas sa contribution. L’auto-merge n’est pas utilisé. La branche doit être à jour avec `main`, le check `tests` doit être vert et toutes les conversations doivent être résolues. Le mainteneur vérifie ensuite le diff et le message qui arrivera dans `main`, puis décide de fusionner ou non.
 
-Ne créez pas manuellement un tag ou une release pour une contribution ordinaire.
+Ne créez pas manuellement de tag Git ni de release GitHub : la chaîne de livraison est sans tag.
 
 ## Après la fusion
 
 Le push dans `main` déclenche automatiquement la chaîne de release, détaillée dans [Release et livraison](docs/release.md) :
 
 1. refus d’un SHA qui n’est plus le `main` courant ;
-2. calcul de la prochaine version depuis les commits éligibles ;
+2. calcul de la prochaine version depuis les commits éligibles non encore marqués par le statut `evaly/release-receipt` ;
 3. arrêt sans release si aucun changement produit n’est détecté ;
 4. double construction reproductible de l’artefact ;
 5. production du reçu, de la décision et des empreintes ;
-6. création ou reprise sûre du tag et de la release GitHub ;
+6. publication du lot validé en artefact GitHub Actions (sans tag Git ni GitHub Release) ;
 7. téléchargement du même artefact par le job de déploiement ;
 8. soumission au service de déploiement ;
-9. vérification de la transaction, de la version, du SHA et de la santé.
+9. vérification de la transaction, de la version, du SHA et de la santé ;
+10. enregistrement du statut de commit `evaly/release-receipt` après réussite.
 
 Une réussite n’est annoncée qu’après un état terminal accepté. Un état `HOLD`, `UNKNOWN`, une divergence d’empreinte ou un contrôle de santé rouge fait échouer le workflow.
 
@@ -144,7 +145,7 @@ Le moteur calcule d’abord le prochain cœur SemVer à partir des commits, puis
 - le suffixe fourni est ensuite ajouté à ce nouveau cœur ;
 - sans suffixe, la prochaine release éligible est stable sur ce nouveau cœur.
 
-Le tag alpha existant n’est jamais transformé ou supprimé. La production reste sur la dernière version déployée tant qu’une nouvelle release éligible n’a pas été fusionnée et déployée avec succès. Une promotion du même cœur, par exemple de `X.Y.Z-alpha.1` vers `X.Y.Z`, n’est pas automatisée par le mécanisme actuel.
+Les tags historiques existants ne sont ni transformés ni supprimés, et aucun nouveau tag Git n’est créé. La production reste sur la dernière version déployée tant qu’une nouvelle release éligible n’a pas été fusionnée et déployée avec succès. Une promotion du même cœur, par exemple de `X.Y.Z-alpha.1` vers `X.Y.Z`, n’est pas automatisée par le mécanisme actuel.
 
 ## Autorités séparées
 
@@ -155,6 +156,6 @@ Une contribution de code n’autorise pas :
 - la publication de résultats privés ;
 - un déploiement manuel ;
 - le contournement du chemin de déploiement ;
-- la réécriture d’un tag ou d’une release.
+- la création ou la réécriture d’un tag Git, d’une release GitHub ou d’un statut `evaly/release-receipt`.
 
 La fusion autorise seulement l’automatisation déjà configurée. Toute opération exceptionnelle suit le runbook et conserve ses propres autorisations.

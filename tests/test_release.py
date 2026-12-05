@@ -1,4 +1,7 @@
 from pathlib import Path
+import subprocess
+import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -20,39 +23,36 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual('0.10.0', release.bump('0.9.9', 'breaking'))
         self.assertEqual('0.2.0-alpha.1', release.with_pre_release('0.2.0', 'alpha.1'))
 
+    @staticmethod
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+
+    @classmethod
+    def _commit_file(cls, repo: Path, relative_path: str, content: str, message: str) -> str:
+        target = repo / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding='utf-8')
+        cls._git(repo, 'add', relative_path)
+        cls._git(repo, 'commit', '-m', message)
+        return cls._git(repo, 'rev-parse', 'HEAD')
+
+    @classmethod
+    def _init_release_repo(cls, root: Path) -> tuple[Path, str]:
+        repo = root / 'repo'
+        repo.mkdir()
+        cls._git(repo, 'init', '-b', 'main')
+        cls._git(repo, 'config', 'user.email', 'test@example.com')
+        cls._git(repo, 'config', 'user.name', 'Test User')
+        anchor_sha = cls._commit_file(
+            repo, 'benchmark/__init__.py', "VERSION = '0.44.12'\n", 'chore: anchor baseline')
+        return repo, anchor_sha
+
     def test_tagless_version_is_monotonic_and_idempotent_without_tags(self):
-        import subprocess
-        import tempfile
-
-        def git_in(repo: Path, *args: str) -> str:
-            return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
-
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / 'repo'
-            repo.mkdir()
-            git_in(repo, 'init', '-b', 'main')
-            git_in(repo, 'config', 'user.email', 'test@example.com')
-            git_in(repo, 'config', 'user.name', 'Test User')
-            (repo / 'benchmark').mkdir()
-            (repo / 'benchmark' / '__init__.py').write_text("VERSION = '0.44.12'\n", encoding='utf-8')
-            git_in(repo, 'add', '.')
-            git_in(repo, 'commit', '-m', 'chore: anchor baseline')
-            anchor_sha = git_in(repo, 'rev-parse', 'HEAD')
-
-            (repo / 'a.txt').write_text('1\n', encoding='utf-8')
-            git_in(repo, 'add', 'a.txt')
-            git_in(repo, 'commit', '-m', 'fix(web): corriger un détail')
-            fix_sha = git_in(repo, 'rev-parse', 'HEAD')
-
-            (repo / 'README.md').write_text('doc\n', encoding='utf-8')
-            git_in(repo, 'add', 'README.md')
-            git_in(repo, 'commit', '-m', 'docs: ajouter une note')
-            docs_sha = git_in(repo, 'rev-parse', 'HEAD')
-
-            (repo / 'b.txt').write_text('2\n', encoding='utf-8')
-            git_in(repo, 'add', 'b.txt')
-            git_in(repo, 'commit', '-m', 'feat(api): nouvelle option')
-            feat_sha = git_in(repo, 'rev-parse', 'HEAD')
+            repo, anchor_sha = self._init_release_repo(Path(tmp))
+            fix_sha = self._commit_file(repo, 'a.txt', '1\n', 'fix(web): corriger un détail')
+            docs_sha = self._commit_file(repo, 'README.md', 'doc\n', 'docs: ajouter une note')
+            feat_sha = self._commit_file(repo, 'b.txt', '2\n', 'feat(api): nouvelle option')
 
             with patch.object(release, 'VERSION_ANCHOR_SHA', anchor_sha), \
                  patch.object(release, 'VERSION_ANCHOR', '0.44.12'):
@@ -65,7 +65,28 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(d1, d1_repeat)
             self.assertIsNone(d_docs['version'])
             self.assertEqual('0.45.0-alpha.1', d2['version'])
-            self.assertEqual('', git_in(repo, 'tag'))
+            self.assertEqual('', self._git(repo, 'tag'))
+
+    def test_undelivered_fix_remains_eligible_across_following_docs_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, anchor_sha = self._init_release_repo(Path(tmp))
+            self._commit_file(repo, 'a.txt', '1\n', 'fix(web): corriger un détail')
+            docs_sha = self._commit_file(repo, 'README.md', 'doc 1\n', 'docs: ajouter une note')
+            docs2_sha = self._commit_file(repo, 'README.md', 'doc 2\n', 'docs: préciser le guide')
+
+            with patch.object(release, 'VERSION_ANCHOR_SHA', anchor_sha), \
+                 patch.object(release, 'VERSION_ANCHOR', '0.44.12'):
+                pending = release.decision(repo, docs_sha, base=anchor_sha, pre_release='alpha.1')
+                after_receipt = release.decision(repo, docs2_sha, base=docs_sha)
+                same_sha = release.decision(repo, docs_sha, base=docs_sha)
+                bootstrapped = release.decision(
+                    repo, docs_sha, base=docs_sha, pre_release='alpha.2', bootstrap_pre_release=True)
+
+            self.assertEqual('patch', pending['level'])
+            self.assertEqual('0.44.13-alpha.1', pending['version'])
+            self.assertIsNone(after_receipt['version'])
+            self.assertIsNone(same_sha['version'])
+            self.assertEqual('0.44.13-alpha.2', bootstrapped['version'])
 
     def test_explicit_bootstrap_can_create_first_alpha_without_product_commit(self):
         with patch.object(release, 'git', side_effect=['a' * 40, 'b' * 40, 'b' * 40]), \
@@ -87,11 +108,11 @@ class ReleaseTests(unittest.TestCase):
         ]))
 
     def test_release_workflow_is_serialized_tagless_and_disabled_until_activation(self):
-        import tomllib
-
         workflow = Path('.github/workflows/release.yml').read_text(encoding='utf-8')
         ci_workflow = Path('.github/workflows/ci.yml').read_text(encoding='utf-8')
         wf_cfg = tomllib.loads(Path('.agents/workflow.toml').read_text(encoding='utf-8'))
+        contributing = Path('CONTRIBUTING.md').read_text(encoding='utf-8')
+        release_doc = Path('docs/release.md').read_text(encoding='utf-8')
 
         self.assertEqual(2, wf_cfg['tier'])
         self.assertEqual([], wf_cfg['direct_paths'])
@@ -119,6 +140,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn('useradmin@10.10.0.33', workflow)
         self.assertIn('main_sha="$(git rev-parse origin/main^{commit})"', workflow)
         self.assertNotIn('cp "$receipt" "$RUNNER_TEMP/build-receipt.json"', workflow)
+        self.assertIn('statuses: read', workflow)
+        self.assertIn('statuses: write', workflow)
+        self.assertIn('record-receipt:', workflow)
+        self.assertIn('evaly/release-receipt', workflow)
+        self.assertIn("needs.prepare.result == 'success'", workflow)
+        self.assertIn('artifact_sha256: ${{ steps.build.outputs.artifact_sha256 }}', workflow)
+        self.assertIn('VERSION_ANCHOR_SHA', workflow)
+        self.assertNotIn('création ou reprise sûre du tag', contributing)
+        self.assertIn('evaly/release-receipt', contributing)
+        self.assertIn('evaly/release-receipt', release_doc)
 
     def test_env_example_matches_the_variables_read_by_the_code(self):
         import os

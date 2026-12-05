@@ -11,6 +11,8 @@
 
 La version calculée est passée au constructeur, injectée dans `benchmark.VERSION` et `release.json`, sans création de tag Git ni de GitHub Release publique. Une préversion avec un suffixe comme `alpha.N` est demandée par l’entrée `pre_release` du déclenchement manuel ou par la variable `BENCHMARK_PRE_RELEASE`. Le même commit produit toujours la même version et le même artefact : la concurrence est sérialisée et `SHA256SUMS` scelle `benchmark-runtime.tar.gz`, `build-receipt.json` et `release-decision.json` dans le lot Actions transmis directement à `deploy`.
 
+En fin de livraison réussie, le workflow enregistre le statut de commit GitHub `evaly/release-receipt` sur le SHA livré (sans créer de tag ni accorder `contents: write`). Lors d’un push suivant, `prepare` recherche le dernier commit de `main` portant `evaly/release-receipt` en succès depuis l’ancre de versionnement afin de ne jamais perdre un changement produit non encore livré après une exécution interrompue ou un échec de déploiement.
+
 ## Preuves
 
 La CI PR exécute les tests, valide la syntaxe des workflows, construit deux fois le runtime et compare les octets. La chaîne de livraison produit un lot Actions vérifié contenant `benchmark-runtime.tar.gz`, `release-decision.json`, `build-receipt.json` et `SHA256SUMS`. Le service de déploiement vérifie ensuite la provenance, l’intégrité et la santé de la version livrée.
