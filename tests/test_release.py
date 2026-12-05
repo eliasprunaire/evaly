@@ -88,6 +88,47 @@ class ReleaseTests(unittest.TestCase):
             self.assertIsNone(same_sha['version'])
             self.assertEqual('0.44.13-alpha.2', bootstrapped['version'])
 
+    def test_bootstrap_prerelease_floor_is_preserved_for_subsequent_commits(self):
+        self.assertEqual('0.45.0-alpha.1', release.receipt_version('Evaly 0.45.0-alpha.1 (0123456789ab)'))
+        self.assertEqual('0.45.0', release.receipt_version('Evaly 0.45.0'))
+        with self.assertRaises(ValueError):
+            release.receipt_version('invalid status')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, anchor_sha = self._init_release_repo(Path(tmp))
+            docs1_sha = self._commit_file(repo, 'README.md', 'doc 1\n', 'docs: amorcer les notes')
+            docs2_sha = self._commit_file(repo, 'README.md', 'doc 2\n', 'docs: completer les notes')
+            fix1_sha = self._commit_file(repo, 'a.txt', '1\n', 'fix(web): corriger un détail')
+            feat1_sha = self._commit_file(repo, 'b.txt', '2\n', 'feat(api): nouvelle option')
+
+            with patch.object(release, 'VERSION_ANCHOR_SHA', anchor_sha), \
+                 patch.object(release, 'VERSION_ANCHOR', '0.44.12'):
+                boot = release.decision(
+                    repo, docs1_sha, base=anchor_sha, pre_release='alpha.1', bootstrap_pre_release=True)
+                docs_only = release.decision(
+                    repo, docs2_sha, base=docs1_sha, base_version=boot['version'])
+                after_fix = release.decision(
+                    repo, fix1_sha, base=docs1_sha, pre_release='alpha.1', base_version=boot['version'])
+                after_feat = release.decision(
+                    repo, feat1_sha, base=fix1_sha, pre_release='alpha.1', base_version=after_fix['version'])
+                reboot_alpha2 = release.decision(
+                    repo, docs1_sha, base=docs1_sha, pre_release='alpha.2',
+                    bootstrap_pre_release=True, base_version=boot['version'])
+                reboot_same_alpha = release.decision(
+                    repo, docs1_sha, base=docs1_sha, pre_release='alpha.1',
+                    bootstrap_pre_release=True, base_version=boot['version'])
+                reboot_from_stable = release.decision(
+                    repo, docs1_sha, base=docs1_sha, pre_release='alpha.1',
+                    bootstrap_pre_release=True, base_version='0.45.0')
+
+            self.assertEqual('0.45.0-alpha.1', boot['version'])
+            self.assertIsNone(docs_only['version'])
+            self.assertEqual('0.45.1-alpha.1', after_fix['version'])
+            self.assertEqual('0.46.0-alpha.1', after_feat['version'])
+            self.assertEqual('0.45.0-alpha.2', reboot_alpha2['version'])
+            self.assertEqual('0.46.0-alpha.1', reboot_same_alpha['version'])
+            self.assertEqual('0.46.0-alpha.1', reboot_from_stable['version'])
+
     def test_explicit_bootstrap_can_create_first_alpha_without_product_commit(self):
         with patch.object(release, 'git', side_effect=['a' * 40, 'b' * 40, 'b' * 40]), \
              patch.object(release, '_is_ancestor', return_value=False), \
@@ -150,6 +191,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn('création ou reprise sûre du tag', contributing)
         self.assertIn('evaly/release-receipt', contributing)
         self.assertIn('evaly/release-receipt', release_doc)
+        self.assertIn('receipt_version', workflow)
+        self.assertIn('--base-version', workflow)
 
     def test_env_example_matches_the_variables_read_by_the_code(self):
         import os

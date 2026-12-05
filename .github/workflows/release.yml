@@ -72,17 +72,19 @@ jobs:
           set -euo pipefail
           anchor="$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c \
             'from tools.release import VERSION_ANCHOR_SHA; print(VERSION_ANCHOR_SHA)')"
+          base_version=""
           if git merge-base --is-ancestor "$anchor" "$SOURCE_SHA"; then
             base="$anchor"
             commits="$(git rev-list --first-parent "${anchor}..${SOURCE_SHA}")"
             for sha in $commits; do
-              found="$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/status?per_page=100" \
-                --jq '[.statuses[] | select(.context == "evaly/release-receipt" and .state == "success")] | length > 0')"
-              case "$found" in
-                true) base="$sha"; break ;;
-                false) ;;
-                *) echo "Réponse inattendue pour evaly/release-receipt sur $sha: $found" >&2; exit 1 ;;
-              esac
+              status_desc="$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/status?per_page=100" \
+                --jq '([.statuses[] | select(.context == "evaly/release-receipt" and .state == "success")][0] // null) | if . == null then "__NONE__" else (.description // "") end')"
+              if [ "$status_desc" != "__NONE__" ]; then
+                base="$sha"
+                base_version="$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c \
+                  'import sys; from tools.release import receipt_version; print(receipt_version(sys.argv[1]))' "$status_desc")"
+                break
+              fi
             done
           else
             base="$BEFORE_SHA"
@@ -94,8 +96,10 @@ jobs:
           if [ -z "$pre_release" ]; then pre_release="$DEFAULT_PRE_RELEASE"; fi
           bootstrap=()
           if [ -n "$INPUT_PRE_RELEASE" ]; then bootstrap+=(--bootstrap-pre-release); fi
+          base_version_args=()
+          if [ -n "$base_version" ]; then base_version_args+=(--base-version "$base_version"); fi
           uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python tools/release.py \
-            --head "$SOURCE_SHA" --base "$base" --pre-release "$pre_release" "${bootstrap[@]}" > release-decision.json
+            --head "$SOURCE_SHA" --base "$base" --pre-release "$pre_release" "${bootstrap[@]}" "${base_version_args[@]}" > release-decision.json
           version="$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c \
             'import json,sys; print(json.load(open(sys.argv[1]))["version"] or "")' release-decision.json)"
           if [ -z "$version" ]; then
