@@ -1,0 +1,8 @@
+tier = 2
+verify_fast = [
+  "npx --yes pyright@1.1.414 --project pyrightconfig.json",
+  "uvx --from ruff==0.16.3 ruff check --no-cache --select F benchmark benchmark_web",
+  "node --check benchmark_web/privacy.js",
+  "node --check tests/privacy_browser.test.cjs",
+]
+direct_paths = []

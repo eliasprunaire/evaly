@@ -28,11 +28,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      statuses: read
     outputs:
       eligible: ${{ steps.version.outputs.eligible }}
       source_sha: ${{ steps.source.outputs.source_sha }}
       version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
+      artifact_sha256: ${{ steps.build.outputs.artifact_sha256 }}
     steps:
       - name: Récupérer main sans identifiants persistants
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,22 +63,43 @@ jobs:
       - name: Déterminer la version unique
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
           BEFORE_SHA: ${{ github.event.before }}
           INPUT_PRE_RELEASE: ${{ inputs.pre_release || '' }}
           DEFAULT_PRE_RELEASE: ${{ vars.BENCHMARK_PRE_RELEASE || '' }}
         run: |
           set -euo pipefail
-          base="$BEFORE_SHA"
-          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-            base="$(git rev-parse "$SOURCE_SHA^")"
+          anchor="$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c \
+            'from tools.release import VERSION_ANCHOR_SHA; print(VERSION_ANCHOR_SHA)')"
+          base_version=""
+          if git merge-base --is-ancestor "$anchor" "$SOURCE_SHA"; then
+            base="$anchor"
+            commits="$(git rev-list --first-parent "${anchor}..${SOURCE_SHA}")"
+            for sha in $commits; do
+              status_desc="$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/status?per_page=100" \
+                --jq '([.statuses[] | select(.context == "evaly/release-receipt" and .state == "success")][0] // null) | if . == null then "__NONE__" else (.description // "") end')"
+              if [ "$status_desc" != "__NONE__" ]; then
+                base="$sha"
+                base_version="$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c \
+                  'import sys; from tools.release import receipt_version; print(receipt_version(sys.argv[1]))' "$status_desc")"
+                break
+              fi
+            done
+          else
+            base="$BEFORE_SHA"
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              base="$(git rev-parse "$SOURCE_SHA^")"
+            fi
           fi
           pre_release="$INPUT_PRE_RELEASE"
           if [ -z "$pre_release" ]; then pre_release="$DEFAULT_PRE_RELEASE"; fi
           bootstrap=()
           if [ -n "$INPUT_PRE_RELEASE" ]; then bootstrap+=(--bootstrap-pre-release); fi
+          base_version_args=()
+          if [ -n "$base_version" ]; then base_version_args+=(--base-version "$base_version"); fi
           uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python tools/release.py \
-            --head "$SOURCE_SHA" --base "$base" --pre-release "$pre_release" "${bootstrap[@]}" > release-decision.json
+            --head "$SOURCE_SHA" --base "$base" --pre-release "$pre_release" "${bootstrap[@]}" "${base_version_args[@]}" > release-decision.json
           version="$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c \
             'import json,sys; print(json.load(open(sys.argv[1]))["version"] or "")' release-decision.json)"
           if [ -z "$version" ]; then
@@ -87,9 +109,9 @@ jobs:
           fi
           echo "eligible=true" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
       - name: Construire deux fois et promouvoir le premier artefact
+        id: build
         if: steps.version.outputs.eligible == 'true'
         env:
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
@@ -104,10 +126,12 @@ jobs:
           uv run --with-requirements benchmark/requirements-runtime.lock --python 3.14.7 python tools/build_runtime.py \
             --source "$SOURCE_SHA" --version "$VERSION" --output "$second" > /dev/null
           cmp "$first" "$second"
-          test "$(sha256sum "$first" | cut -d' ' -f1)" = "$(uv run --with-requirements benchmark/requirements-runtime.lock --python 3.14.7 python -c \
+          artifact_sha256="$(sha256sum "$first" | cut -d' ' -f1)"
+          test "$artifact_sha256" = "$(uv run --with-requirements benchmark/requirements-runtime.lock --python 3.14.7 python -c \
             'import json,sys; print(json.load(open(sys.argv[1]))["artifact_sha256"])' "$receipt")"
+          echo "artifact_sha256=$artifact_sha256" >> "$GITHUB_OUTPUT"
           cp release-decision.json "$RUNNER_TEMP/release-decision.json"
-          printf '%s  %s\n' "$(sha256sum "$first" | cut -d' ' -f1)" benchmark-runtime.tar.gz > "$RUNNER_TEMP/SHA256SUMS"
+          printf '%s  %s\n' "$artifact_sha256" benchmark-runtime.tar.gz > "$RUNNER_TEMP/SHA256SUMS"
           printf '%s  %s\n' "$(sha256sum "$receipt" | cut -d' ' -f1)" build-receipt.json >> "$RUNNER_TEMP/SHA256SUMS"
           printf '%s  %s\n' "$(sha256sum release-decision.json | cut -d' ' -f1)" release-decision.json >> "$RUNNER_TEMP/SHA256SUMS"
 
@@ -115,7 +139,7 @@ jobs:
         if: steps.version.outputs.eligible == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bench-x-release-${{ steps.version.outputs.tag }}
+          name: bench-x-release-${{ steps.version.outputs.version }}
           if-no-files-found: error
           retention-days: 7
           path: |
@@ -124,80 +148,9 @@ jobs:
             ${{ runner.temp }}/release-decision.json
             ${{ runner.temp }}/SHA256SUMS
 
-  release:
-    needs: prepare
-    if: ${{ needs.prepare.outputs.eligible == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Récupérer les références Git sans identifiants persistants
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Récupérer le lot validé
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: bench-x-release-${{ needs.prepare.outputs.tag }}
-          path: release-bundle
-
-      - name: Créer ou reprendre la release sans réécrire le tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          cd release-bundle
-          if git ls-remote --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
-            test "$(git rev-list -n1 "$TAG")" = "$SOURCE_SHA"
-          fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            target="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)"
-            prerelease="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)"
-            test "$target" = "$SOURCE_SHA" || test "$target" = "$TAG"
-            case "$VERSION" in
-              *-*) test "$prerelease" = true ;;
-              *) test "$prerelease" = false ;;
-            esac
-          else
-            flags=()
-            case "$VERSION" in *-*) flags+=(--prerelease);; esac
-            notes="$(printf 'Evaly %s\n\nCommit source: %s\nLa provenance est vérifiée par le constructeur et le contrôleur.\n' "$VERSION" "$SOURCE_SHA")"
-            gh release create "$TAG" benchmark-runtime.tar.gz build-receipt.json release-decision.json SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "$TAG" \
-              --notes "$notes" "${flags[@]}"
-          fi
-
-      - name: Vérifier ou compléter chaque asset sans écraser une divergence
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          set -euo pipefail
-          cd release-bundle
-          remote_dir="$RUNNER_TEMP/release-assets"
-          mkdir -p "$remote_dir"
-          for name in benchmark-runtime.tar.gz build-receipt.json release-decision.json SHA256SUMS; do
-            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
-              rm -rf "$remote_dir/$name"
-              mkdir -p "$remote_dir/$name"
-              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$remote_dir/$name"
-              cmp "$name" "$remote_dir/$name/$name"
-            else
-              gh release upload "$TAG" "$name" --repo "$GITHUB_REPOSITORY"
-            fi
-          done
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish,assets,isPrerelease
-
   deploy:
-    needs: [prepare, release]
-    if: ${{ needs.release.result == 'success' && vars.BENCHMARK_DEPLOY_ENABLED == 'true' }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.eligible == 'true' && vars.BENCHMARK_DEPLOY_ENABLED == 'true' }}
     runs-on: [bench-deploy]
     environment:
       name: production
@@ -215,7 +168,7 @@ jobs:
       - name: Télécharger exactement les assets de la release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: bench-x-release-${{ needs.prepare.outputs.tag }}
+          name: bench-x-release-${{ needs.prepare.outputs.version }}
           path: release-bundle
 
       - name: Vérifier l’artefact validé avant transfert
@@ -234,7 +187,6 @@ jobs:
       - name: Soumettre la transaction au contrôleur
         env:
           SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
-          TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
         run: |
@@ -309,3 +261,28 @@ jobs:
           assert value['artifact_sha256'] == json.load(open('release-bundle/build-receipt.json'))['artifact_sha256']
           PY
           cat deployment-receipt.json >> "$GITHUB_STEP_SUMMARY"
+
+  record-receipt:
+    needs: [prepare, deploy]
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.eligible == 'true' && needs.deploy.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Enregistrer le statut de livraison sans tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARTIFACT_SHA256: ${{ needs.prepare.outputs.artifact_sha256 }}
+        run: |
+          set -euo pipefail
+          test -n "$SOURCE_SHA"
+          test -n "$VERSION"
+          test -n "$ARTIFACT_SHA256"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SOURCE_SHA" \
+            -X POST \
+            -f state=success \
+            -f context=evaly/release-receipt \
+            -f description="Evaly $VERSION (${ARTIFACT_SHA256:0:12})" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
