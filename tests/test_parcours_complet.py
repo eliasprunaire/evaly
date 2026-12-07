@@ -8030,6 +8030,153 @@ class ParcoursComplet(unittest.TestCase):
         self.assertIn('mistral_benchmark', erreur)
         self.assertFalse(marque.exists(), 'le fils ne doit pas se lancer')
 
+    def test_evaluateur_ablation_applique_la_regle_preenregistree_en_lecture_seule(self):
+        racine = Path(__file__).resolve().parents[1]
+
+        def runs(scores, *, opened=None, reg=False, blinded=True, audited=True):
+            return [
+                {
+                    'score': score,
+                    'opened_files': opened or [],
+                    'critical_regression': reg,
+                    'blinded_artifacts_only': blinded,
+                    'transcript_leak_audited': audited,
+                }
+                for score in scores
+            ]
+
+        def evaluer(nom, payload):
+            fichier = self.public / f'{nom}.json'
+            fichier.write_text(json.dumps(payload), encoding='utf-8')
+            avant = fichier.stat().st_mtime_ns
+            proc = subprocess.run(
+                [sys.executable, str(racine / 'tools' / 'ablation_scorecard.py'), str(fichier), '--json'],
+                cwd=racine,
+                env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertEqual(avant, fichier.stat().st_mtime_ns)
+            return json.loads(proc.stdout)
+
+        def payload(a_runs, b_runs, c_runs, *, min_delta=2.0, min_replicates=3, a_docs=None):
+            return {
+                'min_median_delta': min_delta,
+                'min_replicates': min_replicates,
+                'arms': {
+                    'A_full': {
+                        'bytes': 18000,
+                        'declared_docs': a_docs if a_docs is not None else ['AGENTS.md'],
+                        'runs': a_runs,
+                    },
+                    'B_domain_only': {'bytes': 6000, 'declared_docs': ['AGENTS.md'], 'runs': b_runs},
+                    'C_minimal_root': {'bytes': 1500, 'declared_docs': ['AGENTS.md'], 'runs': c_runs},
+                },
+            }
+
+        with self.subTest('keep_larger_vs_smallest'):
+            res = evaluer(
+                'keep-larger',
+                payload(
+                    runs([9.0, 9.5, 8.5], opened=['AGENTS.md', 'skills/a/SKILL.md']),
+                    runs([8.0, 8.0, 8.0], opened=['AGENTS.md']),
+                    runs([5.0, 5.0, 5.0], opened=['AGENTS.md']),
+                    a_docs=['AGENTS.md', 'skills/a/SKILL.md', 'docs/unused.md'],
+                ),
+            )
+            self.assertEqual('KEEP_LARGER', res['verdict'])
+            self.assertEqual(['docs/unused.md'], res['never_opened_docs'])
+
+        with self.subTest('prune_to_minimal_below_threshold'):
+            res = evaluer(
+                'prune-minimal',
+                payload(
+                    runs([7.5, 7.0, 8.0], opened=['AGENTS.md']),
+                    runs([7.0, 7.5, 7.0], opened=['AGENTS.md']),
+                    runs([7.0, 7.0, 7.5], opened=['AGENTS.md']),
+                ),
+            )
+            self.assertEqual('PRUNE_TO_MINIMAL', res['verdict'])
+
+        with self.subTest('keep_domain_only'):
+            res = evaluer(
+                'keep-domain',
+                payload(
+                    runs([6.0, 6.0, 6.0], opened=['AGENTS.md']),
+                    runs([8.0, 8.0, 8.0], opened=['AGENTS.md']),
+                    runs([5.0, 5.0, 5.0], opened=['AGENTS.md']),
+                ),
+            )
+            self.assertEqual('KEEP_DOMAIN_ONLY', res['verdict'])
+
+        with self.subTest('block_minimal_with_critical_regression'):
+            res = evaluer(
+                'c-regressed',
+                payload(
+                    runs([6.0, 6.0, 6.0], opened=['AGENTS.md']),
+                    runs([6.0, 6.0, 6.0], opened=['AGENTS.md']),
+                    runs([5.0, 5.0, 5.0], opened=['AGENTS.md'], reg=True),
+                ),
+            )
+            self.assertEqual('INCONCLUSIVE', res['verdict'])
+
+        with self.subTest('prune_to_smaller_and_all_regressed'):
+            res_smaller = evaluer(
+                'a-regressed',
+                payload(
+                    runs([9.0, 9.0, 9.0], reg=True),
+                    runs([6.0, 6.0, 6.0]),
+                    runs([5.0, 5.0, 5.0]),
+                ),
+            )
+            self.assertEqual('PRUNE_TO_SMALLER', res_smaller['verdict'])
+
+            res_all = evaluer(
+                'all-regressed',
+                payload(
+                    runs([9.0, 9.0, 9.0], reg=True),
+                    runs([6.0, 6.0, 6.0], reg=True),
+                    runs([5.0, 5.0, 5.0], reg=True),
+                ),
+            )
+            self.assertEqual('INCONCLUSIVE', res_all['verdict'])
+
+        with self.subTest('enforce_min_replicates_lower_bound'):
+            res_one = evaluer(
+                'min-rep-1-run',
+                payload(
+                    runs([9.0]),
+                    runs([6.0]),
+                    runs([5.0]),
+                    min_replicates=1,
+                ),
+            )
+            self.assertEqual('INCONCLUSIVE', res_one['verdict'])
+
+            res_three = evaluer(
+                'min-rep-3-runs',
+                payload(
+                    runs([9.0, 9.0, 9.0]),
+                    runs([6.0, 6.0, 6.0]),
+                    runs([5.0, 5.0, 5.0]),
+                    min_replicates=1,
+                ),
+            )
+            self.assertEqual('INCONCLUSIVE', res_three['verdict'])
+
+        with self.subTest('missing_replicates_or_blinding'):
+            res = evaluer(
+                'missing-blinding',
+                payload(
+                    runs([9.0, 9.5], blinded=False),
+                    runs([6.0, 6.0, 6.0]),
+                    runs([5.0, 5.0, 5.0]),
+                ),
+            )
+            self.assertEqual('INCONCLUSIVE', res['verdict'])
+
 
 if __name__ == '__main__':
     unittest.main()

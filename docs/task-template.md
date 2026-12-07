@@ -310,3 +310,5 @@ Limite d’attribution affichée : `<formulation conforme au PRD, section 8, et 
 - [ ] les pièces publiables sont autorisées et les restrictions sont visibles
 
 Un scénario de maquette ou un exemple pédagogique ne devient pas implicitement une tâche exécutable du catalogue. Le score pondéré personnalisé reste une capacité différée du PRD, sans formule ni exécution dans ce gabarit.
+
+Pour comparer trois jeux d'instructions agent par ablation en aveugle dans ce cadre, appliquer le [protocole d'ablation de contexte en aveugle](context-ablation-protocol.md).
