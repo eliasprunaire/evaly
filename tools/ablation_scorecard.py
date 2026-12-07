@@ -14,12 +14,14 @@ from statistics import median
 from typing import Any
 
 REQUIRED_ARMS = ("A_full", "B_domain_only", "C_minimal_root")
+MIN_PROTOCOL_REPLICATES = 3
 
 
 def evaluate_scorecard(payload: dict[str, Any]) -> dict[str, Any]:
     """Calcule les médianes, vérifie les fuites et applique la règle d'élagage pré-enregistrée."""
     min_delta = float(payload.get("min_median_delta", 2.0))
-    min_replicates = int(payload.get("min_replicates", 3))
+    requested_min_replicates = int(payload.get("min_replicates", MIN_PROTOCOL_REPLICATES))
+    min_replicates = max(MIN_PROTOCOL_REPLICATES, requested_min_replicates)
     arms_raw = payload.get("arms", {})
 
     missing_arms = [arm for arm in REQUIRED_ARMS if arm not in arms_raw]
@@ -33,6 +35,10 @@ def evaluate_scorecard(payload: dict[str, Any]) -> dict[str, Any]:
     arm_stats: dict[str, Any] = {}
     never_opened_union: set[str] = set()
     blockers: list[str] = []
+    if requested_min_replicates < MIN_PROTOCOL_REPLICATES:
+        blockers.append(
+            f"min_replicates ({requested_min_replicates}) < minimum du protocole ({MIN_PROTOCOL_REPLICATES})"
+        )
 
     for arm in REQUIRED_ARMS:
         info = arms_raw[arm]
@@ -81,20 +87,32 @@ def evaluate_scorecard(payload: dict[str, Any]) -> dict[str, Any]:
     b_med = arm_stats["B_domain_only"]["median_score"]
     c_med = arm_stats["C_minimal_root"]["median_score"]
 
-    if arm_stats["A_full"]["critical_regressions"] > 0:
-        verdict = "PRUNE_TO_SMALLER"
-        reason = "A_full présente au moins une régression critique."
-    elif (a_med - b_med) >= min_delta and (a_med - c_med) >= min_delta:
-        verdict = "KEEP_LARGER"
-        reason = f"A_full ({a_med}) dépasse B_domain_only ({b_med}) et C_minimal_root ({c_med}) d'au moins +{min_delta} points."
-    else:
-        best_smaller = "B_domain_only" if b_med >= c_med else "C_minimal_root"
-        if best_smaller == "B_domain_only" and (b_med - c_med) >= min_delta and arm_stats["B_domain_only"]["critical_regressions"] == 0:
-            verdict = "KEEP_DOMAIN_ONLY"
-            reason = f"B_domain_only ({b_med}) bat C_minimal_root ({c_med}) de >= +{min_delta} points et A_full n'atteint pas le seuil."
+    a_reg = arm_stats["A_full"]["critical_regressions"]
+    b_reg = arm_stats["B_domain_only"]["critical_regressions"]
+    c_reg = arm_stats["C_minimal_root"]["critical_regressions"]
+
+    if a_reg > 0:
+        if b_reg == 0 or c_reg == 0:
+            verdict = "PRUNE_TO_SMALLER"
+            reason = "A_full présente au moins une régression critique."
         else:
-            verdict = "PRUNE_TO_MINIMAL"
-            reason = f"Le texte supplémentaire ne bat pas le plus petit ensemble de +{min_delta} points (A={a_med}, B={b_med}, C={c_med})."
+            verdict = "INCONCLUSIVE"
+            reason = "Tous les bras présentent au moins une régression critique."
+    elif (a_med - c_med) >= min_delta:
+        verdict = "KEEP_LARGER"
+        reason = f"A_full ({a_med}) dépasse C_minimal_root ({c_med}) d'au moins +{min_delta} points."
+    elif b_med >= c_med and (b_med - c_med) >= min_delta and b_reg == 0:
+        verdict = "KEEP_DOMAIN_ONLY"
+        reason = f"B_domain_only ({b_med}) bat C_minimal_root ({c_med}) de >= +{min_delta} points et A_full n'atteint pas le seuil."
+    elif c_reg == 0:
+        verdict = "PRUNE_TO_MINIMAL"
+        reason = f"Le texte supplémentaire ne bat pas le plus petit ensemble de +{min_delta} points (A={a_med}, B={b_med}, C={c_med})."
+    else:
+        verdict = "INCONCLUSIVE"
+        reason = (
+            f"C_minimal_root présente {c_reg} régression(s) critique(s) : "
+            f"aucune configuration élaguée éligible ne peut être sélectionnée (A={a_med}, B={b_med}, C={c_med})."
+        )
 
     return {
         "verdict": verdict,
