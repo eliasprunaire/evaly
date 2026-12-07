@@ -1190,11 +1190,26 @@ class ExecutorReadTests(unittest.TestCase):
                 # Requête incomplète : le seul fil de travail attend sa fin
                 held.connect(str(sock))
                 held.sendall(b'{"method":')
-                time.sleep(0.2)
-                self.assertEqual('ok', executor_health(sock)['storage'])
-                # Une requête ordinaire reste refusée tout de suite, avec un motif lisible
-                result = preparation_request(sock, 'GET', '/preparation', token)
-                self.assertEqual((503, 'SATURATED'), (result['status'], result['value']['error_code']))
+                # Un octet sans fin de ligne toutes les 0,5 s : la lecture du gestionnaire (délai de 2 s) reste en cours
+                alive = threading.Event()
+
+                def keep():
+                    while not alive.wait(0.5):
+                        try:
+                            held.sendall(b' ')
+                        except OSError:
+                            return
+                feeder = threading.Thread(target=keep, daemon=True)
+                feeder.start()
+                try:
+                    time.sleep(0.2)
+                    self.assertEqual('ok', executor_health(sock)['storage'])
+                    # Une requête ordinaire reste refusée tout de suite, avec un motif lisible
+                    result = preparation_request(sock, 'GET', '/preparation', token)
+                    self.assertEqual((503, 'SATURATED'), (result['status'], result['value']['error_code']))
+                finally:
+                    alive.set()
+                    feeder.join()
 
     def test_arret_ferme_l_ecoute_avant_d_attendre_les_fils(self):
         entered, release = threading.Event(), threading.Event()
