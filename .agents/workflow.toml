@@ -1,4 +1,4 @@
-tier = 2
+tier = 2  # PR obligatoire
 verify_fast = [
   "npx --yes pyright@1.1.414 --project pyrightconfig.json",
   "uvx --from ruff==0.16.3 ruff check --no-cache --select F benchmark benchmark_web",
