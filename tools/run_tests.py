@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -14,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RAN_RE = re.compile(r'^Ran (\d+) tests? in [\d.]+s$', re.MULTILINE)
 STATUS_RE = re.compile(r'^(OK|FAILED)(?:\s*\(([^)]*)\))?$')
 SKIPPED_RE = re.compile(r'\bskipped=(\d+)\b')
+# Ce module lance des rafales de 50 visiteurs et des délais socket de 0,2 s / 2 s sensibles à la contention CPU
+SERIAL_MODULES = frozenset({'tests/test_service_processes.py'})
 
 
 def _default_workers() -> int:
@@ -30,6 +33,30 @@ def _iter_cases(suite: unittest.TestSuite):
 
 def _sort_modules(tasks: list[tuple[str, str, int, int]]) -> list[tuple[str, str, int, int]]:
     return sorted(tasks, key=lambda item: (item[3], item[2], item[1]), reverse=True)
+
+
+def _partition_modules(
+    tasks: list[tuple[str, str, int, int]],
+) -> tuple[list[tuple[str, str, int, int]], list[tuple[str, str, int, int]]]:
+    parallel = []
+    serial = []
+    for task in tasks:
+        if f'{task[0]}/{task[1]}' in SERIAL_MODULES:
+            serial.append(task)
+        else:
+            parallel.append(task)
+    return parallel, serial
+
+
+def _execute_plan(parallel_tasks, serial_tasks, workers: int, runner) -> list:
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(runner, task) for task in parallel_tasks]
+        for future in concurrent.futures.as_completed(futures):
+            results.append(future.result())
+    for task in serial_tasks:
+        results.append(runner(task))
+    return results
 
 
 def _collect_modules(suite: unittest.TestSuite, root: Path = ROOT) -> tuple[list[tuple[str, str, int, int]], int]:
@@ -144,6 +171,40 @@ def _self_check() -> None:
     ])
     assert [item[1] for item in ordered] == ['b.py', 'c.py', 'a.py']
 
+    parallel, serial = _partition_modules([
+        ('tests', 'test_a.py', 10, 500),
+        ('tests', 'test_service_processes.py', 32, 400),
+        ('tests', 'test_b.py', 5, 200),
+    ])
+    assert parallel == [('tests', 'test_a.py', 10, 500), ('tests', 'test_b.py', 5, 200)]
+    assert serial == [('tests', 'test_service_processes.py', 32, 400)]
+
+    lock = threading.Lock()
+    active = 0
+    parallel_done = 0
+    seen = []
+
+    def fake_runner(task):
+        nonlocal active, parallel_done
+        is_serial = task[1] == 'test_service_processes.py'
+        with lock:
+            active += 1
+            seen.append((task[1], active, parallel_done))
+            if is_serial:
+                assert parallel_done == 2, f'tâches parallèles inachevées : {parallel_done}'
+                assert active == 1, f'concurrence inattendue en phase séquentielle : {active}'
+        if not is_serial:
+            time.sleep(0.02)
+        with lock:
+            active -= 1
+            if not is_serial:
+                parallel_done += 1
+        return task[1]
+
+    outcomes = _execute_plan(parallel, serial, 2, fake_runner)
+    assert len(outcomes) == len(parallel) + len(serial) == 3
+    assert set(outcomes) == {'test_a.py', 'test_b.py', 'test_service_processes.py'}
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Exécuter les modules unittest découverts en parallèle.')
@@ -172,11 +233,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f'ERROR: {exc}', file=sys.stderr)
         return 1
 
-    results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(_run_module, task, ROOT) for task in tasks]
-        for future in concurrent.futures.as_completed(futures):
-            results.append(future.result())
+    parallel_tasks, serial_tasks = _partition_modules(tasks)
+    results = _execute_plan(
+        parallel_tasks,
+        serial_tasks,
+        workers,
+        lambda task: _run_module(task, ROOT),
+    )
 
     elapsed = time.perf_counter() - started
     total_ran = sum(item[4] for item in results)
@@ -193,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     print('-' * 70, file=sys.stderr)
     print(
         f'Ran {total_ran} tests across {len(tasks)} modules in {elapsed:.3f}s '
-        f'(discovered={discovered}, workers={workers}, skipped={total_skipped})',
+        f'(discovered={discovered}, workers={workers}, serial={len(serial_tasks)}, skipped={total_skipped})',
         file=sys.stderr,
     )
     if failed:
