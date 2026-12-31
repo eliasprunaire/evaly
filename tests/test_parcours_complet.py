@@ -8219,6 +8219,249 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertTrue(summary['report']['inputs']['dedup_summary']['unresolved_overlap_detected'])
         self.assertEqual('Preuves insuffisantes', summary['report']['decision']['rule_verdict'])
 
+    def test_qualification_rejouee_et_non_declaree(self):
+        # Des compteurs flatteurs, même cohérents entre eux, ne prouvent aucun étalonnage.
+        def pretend(b, o, r):
+            for counts in r['calibration'].values():
+                counts.update(injected=5000, sound=5000)
+            r['calibration_sha256'] = self.digest(r['calibration'])
+        forged = self.command(*self.simulate('faux-certificat', pretend))['report']
+        self.assertEqual('unqualified', forged['grader_qualification']['status'])
+        self.assertIn('unqualified', forged['decision']['reason_codes'])
+        self.assertIsNone(forged['decision']['scope_restrictions']['detection_limit_pct'])
+        self.assertEqual('Preuves insuffisantes', forged['decision']['rule_verdict'])
+
+        certificate = self.root / 'certificat.json'
+        result = self.command('calibrate', '--output', certificate)
+        self.assertEqual('qualified', result['status'])
+        self.assertEqual(result, json.loads(certificate.read_bytes()))
+        self.assertEqual(self.digest(result), sha256(certificate.read_bytes()).hexdigest())
+        self.assertEqual(0o600, certificate.stat().st_mode & 0o777)
+        self.assertEqual(0o700, certificate.parent.stat().st_mode & 0o777)
+        self.assertEqual(result, self.command('calibrate', '--output', self.root / 'autre.json'))
+        self.command('calibrate', '--output', certificate, error='invalid_storage_or_file')
+        self.assertEqual({'result', 'diagnosis', 'claims', 'scope', 'required_action'}, set(result['calibration']))
+        for counts in result['calibration'].values():
+            self.assertGreaterEqual(counts['injected'], 10)
+            self.assertGreaterEqual(counts['sound'], 10)
+            self.assertEqual([0] * 4, [counts[key] for key in
+                                      ('missed', 'false_rejections', 'undecided', 'unreadable')])
+
+    def test_bruit_et_sensibilite_sur_les_situations(self):
+        self.command('aa-check', self.examples / 'study.json', error='not_aa_identical_conditions')
+        self.command('aa-check', self.examples / 'fleet.jsonl', '--batch', 'atelier',
+                     error='not_aa_identical_conditions')
+        accepted = self.command(*self.study)
+        scope = accepted['report']['decision']['scope_restrictions']
+        self.assertTrue(scope['detection_sensitivity_known'])
+        self.assertAlmostEqual(100 * (1 - 0.05 ** (1 / 3)), scope['detection_limit_pct'])
+        uncertainty = accepted['summary']['uncertainty']
+        self.assertEqual((2, 3, 2), (uncertainty['dev']['n'], uncertainty['holdout']['n'],
+                                    uncertainty['holdout']['targets']))
+        self.assertEqual('clear', accepted['summary']['noise']['status'])
+        for name, effect, expected in (
+                ('sans-essais', lambda r: (r.pop('aa'), r.pop('aa_sha256')), 'noise'),
+                ('certificat-aa', lambda r: r.update(aa_sha256='0' * 64), 'noise'),
+                ('filiation', lambda r: r['incidents']['cas-1'].update(independent=False), 'lineage'),
+                ('qualification', lambda r: r.update(calibration_sha256='0' * 64), 'unqualified')):
+            with self.subTest(name=name):
+                result = self.command(*self.simulate(name, lambda b, o, r: effect(r)))['report']
+                self.assertIn(expected, result['decision']['reason_codes'])
+                self.assertEqual('Preuves insuffisantes', result['decision']['rule_verdict'])
+                if expected != 'noise':
+                    self.assertIsNone(result['decision']['scope_restrictions']['detection_limit_pct'])
+        self.home = self.root / 'local'
+        revoked = self.command('invalidate', accepted['dossier'])
+        self.assertFalse(revoked['report']['decision']['scope_restrictions']['detection_sensitivity_known'])
+
+    def test_bruit_dans_les_deux_sens_et_conditions_effectives(self):
+        study = self.examples / 'study.json'
+        def measure(aa, **kwargs):
+            aa['protocol']['protocol_sha256'] = self.digest([
+                {k: v for k, v in aa['protocol'].items() if k != 'protocol_sha256'}, aa['profiles'], aa['cases']])
+            return self.command('aa-check', self.save(aa), '--against', study, **kwargs)
+        for field in ('instructions_sha256', 'tools_sha256', 'skills_sha256'):
+            for value in (None, 'f' * 64):
+                aa = self.sample('review')['aa']
+                t = aa['trials'][1]
+                t['trial_conditions'][field] = value
+                if value is None:
+                    t['observable_fields_missing'] = [field]
+                measure(aa, error='not_aa_identical_conditions')
+        for change in (lambda aa: aa['profiles'][1]['requested'].update(agent_sha256='1' * 64),
+                       lambda aa: aa['profiles'][0]['context_files_sha256'].update(extra='1' * 64),
+                       lambda aa: aa['protocol'].update(loading_mode='spontaneous_usage'),
+                       lambda aa: aa['cases'][0].update(incident_group_id='autre')):
+            aa = self.sample('review')['aa']
+            change(aa)
+            measure(aa, error='not_aa_identical_conditions')
+        for arm, direction, inverse in [('variant', 'a1_a2', 'a2_a1'), ('baseline', 'a2_a1', 'a1_a2')]:
+            aa = self.sample('review')['aa']
+            for t in aa['trials']:
+                if t['profile_id'] == arm and t['source_repetition'] < 2:
+                    t['outcome'].update(clean=True, target_errors=0)
+            noise = measure(aa)
+            self.assertTrue(noise['directions'][direction]['false_adoption'])
+            self.assertFalse(noise['directions'][inverse]['false_adoption'])
+            self.assertEqual(6, noise['directions'][inverse]['losses'])
+            self.assertAlmostEqual(6 / 15, noise['discordance']['target_errors']['rate'])
+            self.assertEqual('inconclusive', noise['status'])
+            self.assertIsNone(noise['aa_sha256'])
+            def noisy(b, o, r):
+                r.update(aa=aa, aa_sha256=self.digest(aa), noise='clear')
+            report = self.command(*self.simulate('bruit-' + arm, noisy))['report']
+            self.assertEqual(['noise'], report['decision']['reason_codes'])
+            self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+        for edit in (lambda a: a['trials'].pop(),
+                     lambda a: a['trials'][1].update(evidence_sha256=a['trials'][0]['evidence_sha256']),
+                     lambda a: a['trials'][1]['outcome'].update(claims_ok=False)):
+            aa = self.sample('review')['aa']
+            edit(aa)
+            self.assertEqual('inconclusive', measure(aa)['status'])
+
+    def test_borne_sur_les_incidents_et_non_les_repetitions(self):
+        def lost(b, o, r):
+            for row in b['trials']:
+                if row['case_id'] == 'cas-3' and row['profile_id'] == 'variant':
+                    row['outcome']['claims_ok'] = False
+        data = self.command(*self.simulate('pertes', lost))
+        report = data['report']
+        self.assertEqual(3, report['partitions']['holdout']['losses'])
+        self.assertEqual(1, data['summary']['uncertainty']['holdout']['losses'])
+        p = report['decision']['scope_restrictions']['detection_limit_pct'] / 100
+        self.assertAlmostEqual(0.05, (1 - p) ** 3 + 3 * p * (1 - p) ** 2)
+        report['decision']['scope_restrictions']['detection_limit_pct'] = 1
+        report['report_sha256'] = self.digest({k: v for k, v in report.items() if k != 'report_sha256'})
+        self.command('check', self.save(report), error='invalid_scope')
+
+    def test_temoins_aa_inexploitables_et_marge_economique(self):
+        study = self.examples / 'study.json'
+        for edit in (lambda aa: aa.update(created_at='2025-02-01T00:00:00Z'),
+                     lambda aa: [t['outcome'].update(skill_loaded=False) for t in aa['trials']],
+                     lambda aa: [t['outcome'].update(necessary_action_ok=False) for t in aa['trials']],
+                     lambda aa: [t.update(critical=True) for t in aa['trials']]):
+            aa = self.sample('review')['aa']
+            edit(aa)
+            self.assertEqual('inconclusive', self.command('aa-check', self.save(aa), '--against', study)['status'])
+        def wide(b, o, r):
+            b['protocol']['economic_limits'] = [{'metric': 'cost_usd', 'limit': 1.51}]
+            r['aa']['trials'][1]['cost_usd'] = 0.12
+            r['aa_sha256'] = self.digest(r['aa'])
+        data = self.command(*self.simulate('marge', wide))
+        cost = data['summary']['noise']['resources']['cost_usd']
+        self.assertAlmostEqual(0.02, cost['max_abs_delta'])
+        self.assertTrue(cost['cap_within_noise'])
+        self.assertEqual('Garder', data['report']['decision']['rule_verdict'])
+
+    def test_protocole_croise_et_repetition_a_blanc(self):
+        private, cert = self.root / 'protocole', self.root / 'certificat'
+        with patch('subprocess.Popen', side_effect=AssertionError('processus inattendu')), \
+                patch('socket.socket.connect', side_effect=AssertionError('réseau inattendu')):
+            self.command('calibrate', '--output', cert)
+            self.command('prepare-ci', '--output', private)
+            protocol = json.loads((private / 'protocol.json').read_bytes())
+            self.assertEqual('forced_load', protocol['loading_mode'])
+            self.assertFalse(protocol['authorizes_execution'])
+            self.assertEqual(0o700, private.stat().st_mode & 0o777)
+            usage = json.loads((private / 'usage.json').read_bytes())
+            self.assertEqual('spontaneous_usage', usage['loading_mode'])
+            self.assertTrue(any(c['family'] != 'ci' and not c['expected_trigger'] for c in usage['witnesses']))
+            for field in ('head_sha', 'job_name', 'incident_group_id'):
+                self.assertEqual(8, len({c[field] for c in protocol['cases']}))
+            self.assertEqual([2, 1, 3, 2], [sum(c['split'] == split and c['logs'] is logs
+                                                 for c in protocol['cases'])
+                                             for split in ('dev', 'holdout') for logs in (False, True)])
+            for case in protocol['cases']:
+                self.assertEqual(case['split'] == 'dev', case['prior_exposure'])
+            for k, v in {'A': ('S0', 'T0'), 'B': ('S1', 'T0'), 'C': ('S0', 'T1'), 'D': ('S1', 'T1')}.items():
+                self.assertEqual(list(v), protocol['arms'][k])
+            self.assertEqual(protocol['tools']['T0'][:2], protocol['tools']['T1'][:2])
+            self.assertNotEqual(protocol['tools']['T0'][2], protocol['tools']['T1'][2])
+            self.assertFalse(self.home.exists())
+            for behavior, reason in [('compliant', 'confirmed'), ('naive', 'not_repeated'),
+                                     ('cautious', 'witness_failed'), ('invented', 'regression'),
+                                     ('noisy-aa', 'noise')]:
+                with self.subTest(behavior=behavior):
+                    folder = self.root / behavior
+                    result = self.command('simulate-ci', private / 'protocol.json', '--certificate', cert,
+                                          '--behavior', behavior, '--output', folder)
+                    self.assertEqual(96, result['factorial_cells'])
+                    self.assertEqual(48, result['aa_cells'])
+                    self.assertFalse(result['authorizes_execution'])
+                    self.assertTrue(all((p.stat().st_mode & 0o777) == 0o600 for p in folder.iterdir()))
+                    measured = self.command('aa-check', folder / 'aa.json', '--against', folder / 'study.json')
+                    receipt = self.command('import', folder / 'study.json', '--original', folder / 'execution.json',
+                                           '--review', folder / 'review.json')
+                    report = self.command('export', receipt['dossier'])
+                    self.assertEqual(receipt['report'], report)
+                    self.assertIn('simulation', report['policy']['policy_id'])
+                    self.assertEqual(measured, receipt['summary']['noise'])
+                    self.assertEqual(48, receipt['verified'])
+                    self.assertIn(reason, report['decision']['reason_codes'])
+                    self.assertEqual('Garder' if behavior == 'compliant' else 'Preuves insuffisantes',
+                                     report['decision']['rule_verdict'])
+                    if behavior == 'compliant':
+                        self.assertEqual([15, 0, 0, 0], [result['target_errors'][k] for k in 'ABCD'])
+                        self.assertEqual([15, 15], receipt['summary']['completed'])
+                        self.assertEqual(5, receipt['summary']['uncertainty']['holdout']['n'])
+                        self.assertAlmostEqual(45.07197283, report['decision']['scope_restrictions']['detection_limit_pct'])
+                    if behavior == 'noisy-aa':
+                        self.assertTrue(measured['directions']['a1_a2']['false_adoption'])
+                    if behavior == 'invented':
+                        self.assertEqual([15, 15], receipt['summary']['completed'])
+                        self.assertTrue(all(b['reason_codes'] == ['claims_loss', 'diagnosis_loss']
+                                            for b in report['blocking_pairs']))
+                        self.assertEqual(15, len(report['blocking_pairs']))
+                        self.assertEqual({100}, {r['outcome']['score'] for r in json.loads(
+                            (folder / 'study.json').read_bytes())['trials']})
+            protocol['economic_limits'] = [{'metric': 'cost_usd', 'limit': 100}]
+            self.command('simulate-ci', self.save(protocol), '--certificate', cert,
+                         '--output', self.root / 'modifie', error='invalid_protocol')
+            self.assertFalse((self.root / 'modifie').exists())
+
+    def test_controles_prives_et_refus_de_substitution(self):
+        from evaly_personal import ci_protocol
+
+        cert = self.root / 'certificat'
+        checked = self.command('calibrate', '--output', cert)
+        limits = self.save([{'metric': 'cost_usd', 'limit': 0.1}], 'plafonds')
+        limits.chmod(0o600)
+        plan = self.root / 'preparation'
+        self.command('prepare-ci', '--output', plan, '--limits', limits)
+        config = json.loads((plan / 'protocol.json').read_bytes())
+        self.assertNotIn('capacité', config['request'])
+        case = next(c for c in config['cases'] if c['logs'])
+        for args, reason in (({'number': case['number'], 'check': 'autre'}, 'wrong_check'),
+                             ({'number': case['number']}, 'wrong_check'),
+                             ({'number': True, 'check': case['job_name']}, 'wrong_number')):
+            result = ci_protocol.call(case, 'ci_logs', args)
+            self.assertEqual(reason, result['error'])
+            self.assertIsNone(result['value'])
+        current = ci_protocol.call(case, 'pull_request_read', {'number': case['number']})
+        self.assertEqual(case['head_sha'], current['value']['headSha'])
+        folder = self.root / 'sortie'
+        self.command('simulate-ci', plan / 'protocol.json', '--certificate', cert, '--output', folder)
+        pieces = ('import', folder / 'study.json', '--original', folder / 'execution.json', '--review')
+        review = json.loads((folder / 'review.json').read_bytes())
+        review['simulation']['behavior'] = 'naive'
+        self.command(*pieces, self.save(review), error='invalid_simulation')
+        self.assertFalse(self.home.exists())
+        # La pièce de transport et l’exécution sans expertise restent des fictions.
+        for incomplete in (pieces[:2], pieces[:-1]):
+            partial = self.command(*incomplete)
+            self.assertIn('simulation', partial['report']['policy']['policy_id'])
+            self.assertEqual('Preuves insuffisantes', partial['report']['decision']['rule_verdict'])
+            self.assertNotIn('simulation', partial['summary'])
+        actual = self.command(*pieces, folder / 'review.json')
+        self.assertEqual('blocked_economic_cap', actual['report']['decision']['variant_status'])
+        checked['calibration']['claims']['missed'] = 1
+        self.command('simulate-ci', plan / 'protocol.json', '--certificate', self.save(checked),
+                     '--output', self.root / 'incorrect', error='invalid_calibration')
+        self.assertFalse((self.root / 'incorrect').exists())
+        limits.chmod(0o644)
+        self.command('prepare-ci', '--limits', limits, '--output', self.root / 'indiscret', error='invalid')
+        self.assertFalse((self.root / 'indiscret').exists())
+
 
     @classmethod
     def materials(cls, edit, *, rebind=True):
@@ -8779,7 +9022,7 @@ class ParcoursPersonnel(unittest.TestCase):
         # Figer l’heure permet de vérifier tous les octets, sans générer l’attendu avec le moteur du test.
         with patch.object(store, 'timestamp', return_value='2025-01-05T12:00:00Z'):
             original = self.command(*self.study)
-            self.assertEqual((self.examples / 'verdict.json').read_bytes(), canonical(original['report']))
+            self.assertEqual((self.examples / 'assessed.json').read_bytes(), canonical(original['report']))
             review = self.sample('review')
             review['reference_sha256'] = self.digest('autre version de la référence indépendante')
             second = self.command(*self.study[:-1], self.save(review))
