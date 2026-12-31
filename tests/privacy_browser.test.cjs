@@ -135,6 +135,7 @@ for identity in approved_ids:
 import tempfile
 from evaly_personal import imports as personal_imports, views as personal_views, web as personal_web
 from evaly_personal.application import page_for
+from evaly_personal import calibration, ci_protocol, simulation
 from tests.test_parcours_complet import ParcoursPersonnel
 from pathlib import Path
 with tempfile.TemporaryDirectory() as dossier:
@@ -159,6 +160,15 @@ with tempfile.TemporaryDirectory() as dossier:
     local.update(old=page_for(home, loss['dossier'], 1).decode(),
                  current=page_for(home, loss['dossier']).decode(),
                  currentDigest=current['report']['report_sha256'])
+    plan, _ = ci_protocol.prepare([])
+    _, files = simulation.simulate(plan, 'compliant', calibration.certificate())
+    for name in ('study', 'execution', 'review'):
+        (home / name).write_text(json.dumps(files[name]))
+    dry = personal_imports.admit(home, personal_imports.prepare(home / 'study', original=home / 'execution',
+                                                               review=home / 'review'))
+    local.update(dry=page_for(home, dry['dossier']).decode(),
+                 dryCopy=personal_views.render(dry, compact=True).decode(),
+                 dryDigest=dry['report']['report_sha256'])
 print(json.dumps({**browser_views(), 'personal': local,
                   'reference_search': reference_search, 'reference_notices': reference_notices,
                   'reference-referral': reference_referral, 'reference-empty': reference_empty,
@@ -194,12 +204,12 @@ print(json.dumps({**browser_views(), 'personal': local,
     if (url.pathname === '/decision.css') {
       res.setHeader('Content-Type', 'text/css');
       res.end(readFileSync('evaly_personal/decision.css'));
-    } else if (['/decision', '/synthese', '/perte', '/avis', '/revision/1', '/actuel'].includes(url.pathname) ||
+    } else if (['/decision', '/synthese', '/perte', '/avis', '/revision/1', '/actuel', '/simulation', '/copie'].includes(url.pathname) ||
                (url.pathname === '/' && url.searchParams.has('filtre'))) {
       const pages = {'/synthese': 't3', '/perte': 'loss', '/avis': 'lossCopy',
-                     '/revision/1': 'old', '/actuel': 'current'};
+                     '/revision/1': 'old', '/actuel': 'current', '/simulation': 'dry', '/copie': 'dryCopy'};
       const name = pages[url.pathname] || url.searchParams.get('filtre') || 'cibles';
-      const t3 = name === 't3' || name === 'lossCopy';
+      const t3 = name === 't3' || name === 'lossCopy' || name === 'dryCopy';
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (!t3) res.setHeader('Content-Security-Policy', rendered.personal.policy);
       res.end(rendered.personal[name]);
@@ -388,6 +398,30 @@ test('Evaly personnel : même avis, dépliants au clavier, preuves privées abse
       await page.locator('#historique a[href="/revision/1"]').click();
       await identique(rendered.personal.lossDigest);
       assert.ok(await page.getByText('Révision historique.', {exact: false}).first().isVisible());
+      const limits = [];
+      for (const route of ['/simulation', '/copie']) {
+        urls.length = 0;
+        await page.goto(origin + route);
+        const html = await page.content();
+        assert.ok(html.includes(rendered.personal.dryDigest));
+        assert.doesNotMatch(html, /secret-canari|ci_logs|test-linux|P313|archive incomplète|<script/);
+        assert.ok(await page.getByText('Simulation hors ligne.', {exact: true}).isVisible());
+        assert.match(await page.locator('main').innerText(), /45,1 %/);
+        const panel = page.locator('details').filter({has: page.locator('summary', {hasText: 'Variabilité et limites du résultat'})});
+        await panel.locator('summary').first().focus();
+        await page.keyboard.press('Enter');
+        const content = await panel.innerText();
+        assert.match(content, /Clopper-Pearson/);
+        assert.match(content, /3 sur 3/);
+        assert.match(content, /5 situations/);
+        assert.match(content, /Répétitions parfaitement corrélées/);
+        assert.equal(await panel.locator('sup').count(), 2);
+        limits.push(await panel.locator('p').allTextContents());
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        if (route === '/copie') assert.deepEqual(urls, [origin + route]);
+        await page.screenshot({path: 'reports/personal/j3' + route.slice(1) + '-' + width + '-' + colorScheme + '.png', fullPage: true});
+      }
+      assert.deepEqual(limits[0], limits[1]);
       assert.deepEqual(violations, []);
     } finally {await context.close();}
   }
