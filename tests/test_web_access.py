@@ -1210,5 +1210,133 @@ class RelayTimeoutTests(WebServerCase):
                          [self.parsed(line) for line in self.lines()[begin:]])
 
 
+class PersonalAccess(unittest.TestCase):
+    def test_acces_temporaire_lie_au_serveur_et_au_dossier(self):
+        import base64
+        import secrets
+        from contextlib import ExitStack, redirect_stderr
+        from evaly_personal.imports import admit, prepare
+        from evaly_personal.application import page_for
+        from evaly_personal.web import local_server
+        examples = Path(__file__).resolve().parents[1] / 'evaly_personal' / 'examples'
+        with ExitStack() as stack:
+            home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve() / 'home'
+            dossier = admit(home, prepare(examples / 'fleet.jsonl', batch='atelier',
+                question=examples / 'question.json', support=examples / 'protocol.txt'))
+            other = admit(home, prepare(examples / 'study.json', original=examples / 'execution.json',
+                                        review=examples / 'review.json'))
+            password = secrets.token_urlsafe(24)
+            logs = stack.enter_context(redirect_stderr(io.StringIO()))
+            calls = []
+
+            def launch(ref, lifetime=900):
+                def render(revision, selected):
+                    calls.append((revision, selected))
+                    return page_for(home, ref, revision, selected)
+                httpd = local_server(render, password, lifetime=lifetime)
+                self.assertEqual('127.0.0.1', httpd.server_address[0])
+                t = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .02})
+                t.start()
+                stack.callback(httpd.server_close)
+                stack.callback(t.join, 3)
+                stack.callback(httpd.shutdown)
+                return httpd
+
+            def auth(s):
+                return 'Basic ' + base64.b64encode((s.user + ':' + password).encode()).decode()
+
+            s = launch(dossier['dossier'])
+            origin = 'http://127.0.0.1:' + str(s.server_port)
+            def request(status, path='/', *, server=s, headers=(), method='GET', valid=True, host=True):
+                client = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+                try:
+                    client.putrequest(method, path, skip_host=True)
+                    if host and not any(n == 'Host' for n, _ in headers):
+                        client.putheader('Host', '127.0.0.1:' + str(server.server_port))
+                    if valid:
+                        client.putheader('Authorization', auth(s))
+                    for key, value in headers:
+                        client.putheader(key, value)
+                    client.endheaders()
+                    reply = client.getresponse()
+                    body = reply.read()
+                    self.assertEqual(status, reply.status, (method, path))
+                    self.assertEqual('no-store', reply.getheader('Cache-Control'))
+                    self.assertIn("frame-ancestors 'none'", reply.getheader('Content-Security-Policy'))
+                    self.assertNotIn('unsafe-inline', reply.getheader('Content-Security-Policy'))
+                    self.assertIsNone(reply.getheader('Set-Cookie'))
+                    self.assertNotIn(b'secret-canari', body)
+                    self.assertNotIn(password.encode(), body)
+                    return body
+                finally:
+                    client.close()
+
+            request(401, valid=False)
+            request(403, host=False)
+            request(403, headers=[('Host', 'localhost:' + str(s.server_port))])
+            request(403, headers=[('Content-Length', '1')])
+            request(403, headers=[('Transfer-Encoding', 'chunked')])
+            request(403, headers=[('Sec-Fetch-Site', 'none'), ('Sec-Fetch-Site', 'same-origin')])
+            request(403, headers=[('Referer', 'null')])
+            request(403, headers=[('Referer', origin + '/'), ('Referer', origin + '/')])
+            with patch('evaly_personal.web.os.getpid', return_value=-1):
+                request(401)
+            request(403, headers=[('Host', origin[7:]), ('Host', origin[7:])])
+            request(403, headers=[('Origin', 'null')])
+            request(403, headers=[('Origin', origin), ('Origin', origin)])
+            request(403, headers=[('Origin', 'http://127.0.0.1:1')])
+            request(403, headers=[('Referer', 'http://127.0.0.1:2/secret-canari')])
+            request(403, headers=[('Sec-Fetch-Site', 'same-site')])
+            request(403, headers=[('Sec-Fetch-Site', 'cross-site')])
+            request(401, headers=[('Authorization', auth(s))])
+            request(401, headers=[('Cookie', 'private=secret-canari')], valid=False)
+            for verb in ('POST', 'DELETE', 'OPTIONS', 'TRACE', 'PATCH', 'PUT'):
+                request(405, method=verb)
+            for path in ('/preparation/privacy.js', '/secret-canari', '/?token=secret-canari',
+                         '/..%2fsecret-canari', '/' + other['dossier']):
+                request(404, path)
+            request(401, server=launch(other['dossier']))
+            request(401, server=launch(dossier['dossier']))
+            expired = launch(dossier['dossier'], lifetime=0)
+            request(401, server=expired, valid=False, headers=[('Authorization', auth(expired))])
+            self.assertEqual([], calls)
+            body = request(200, headers=[('Sec-Fetch-Site', 'none')])
+            self.assertIn('Preuves insuffisantes'.encode(), body)
+            for path in ('/?filtre=cibles', '/?filtre=pertes', '/revision/1'):
+                page = request(200, path, headers=[('Origin', origin), ('Sec-Fetch-Site', 'same-origin')])
+                self.assertIn(dossier['report']['report_sha256'].encode(), page)
+            self.assertEqual(b'', request(200, method='HEAD'))
+            self.assertIn(b'--papier', request(200, '/preparation/style.css'))
+            self.assertIn(b'--carte', request(200, '/decision.css'))
+            self.assertIn(b'<svg', request(200, '/evaly.svg'))
+            for font in ('MonaSans', 'GeistMono', 'Silkscreen'):
+                self.assertEqual(b'wOF2', request(200, '/preparation/fonts/' + font + '.woff2')[:4])
+            with patch.object(s, 'render', side_effect=ValueError('secret-canari')):
+                request(409)
+            self.assertEqual('', logs.getvalue())
+
+    def test_saisie_masquee_ou_aucun_serveur(self):
+        import warnings
+        from getpass import GetPassWarning
+        from evaly_personal import web
+        from evaly_personal.codec import Refusal
+        from evaly_personal.imports import admit, prepare
+        examples = Path(__file__).resolve().parents[1] / 'evaly_personal' / 'examples'
+
+        def fallback(_):
+            warnings.warn('terminal non fiable', GetPassWarning)
+            raise AssertionError('La lecture avec écho doit rester impossible')
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve() / 'home'
+            ref = admit(home, prepare(examples / 'fleet.jsonl', batch='atelier'))['dossier']
+            with patch.object(web.sys.stdin, 'isatty', return_value=True), \
+                 patch.object(web.sys.stderr, 'isatty', return_value=True), \
+                 patch.object(web, 'getpass', side_effect=fallback), \
+                 patch.object(web, 'local_server', side_effect=AssertionError('ouverture prématurée')):
+                with self.assertRaisesRegex(Refusal, 'interactive_terminal_required'):
+                    web.serve(home, ref)
+
+
 if __name__ == '__main__':
     unittest.main()

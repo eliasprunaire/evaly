@@ -76,8 +76,11 @@ class RuntimeBundleTests(unittest.TestCase):
             def git(*args):
                 return subprocess.check_output(['git', '-C', str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
             git('init')
-            git('add', 'benchmark', 'benchmark_web', 'tools/build_runtime.py')
+            (repo / 'evaly_personal').mkdir()
+            (repo / 'evaly_personal/temoin.py').write_text('CANARI_J1_PUBLIC_INTERDIT = 1')
+            git('add', 'benchmark', 'benchmark_web', 'tools/build_runtime.py', 'evaly_personal')
             commit = git('-c', 'user.name=Test', '-c', 'user.email=test@invalid', 'commit-tree', git('write-tree'), '-m', 'Controlled runtime fixture')
+            self.assertIn('CANARI_J1_PUBLIC_INTERDIT', git('show', commit + ':evaly_personal/temoin.py'))
             first = build(repo, commit, root / 'first.tar.gz')
             (package / 'storage.py').write_text('Invalid uncommitted content')
             second = build(repo, commit, root / 'second.tar.gz')
@@ -89,8 +92,11 @@ class RuntimeBundleTests(unittest.TestCase):
             unpacked = root / 'release'
             unpacked.mkdir()
             with tarfile.open(root / 'first.tar.gz') as archive:
+                self.assertFalse(any('evaly_personal' in name for name in archive.getnames()))
                 archive.extractall(unpacked, filter='data')
             manifest = json.loads((unpacked / 'release.json').read_text())
+            self.assertFalse(any('evaly_personal' in name for name in manifest['files']))
+            self.assertNotIn('CANARI_J1_PUBLIC_INTERDIT', json.dumps(manifest))
             self.assertEqual(commit, manifest['source_sha'])
             self.assertEqual('0.1.0', manifest['version'])
             self.assertIn('benchmark/models.toml', manifest['files'])

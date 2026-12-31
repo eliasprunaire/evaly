@@ -1,0 +1,148 @@
+"""Evaly personnel. Importer et lire des preuves sans lancer d’agent."""
+
+import argparse
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+from benchmark.storage import _private, _root_path
+
+from . import contracts as v1
+from . import fleet, imports, store
+from .codec import Refusal, canonical, read, read_bytes, require
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Refusal("invalid_arguments")
+
+
+def parser():
+    cli = Parser(prog="python -m evaly_personal", description=__doc__, allow_abbrev=False)
+    cli.add_argument("--home", type=Path, default=Path.home() / ".evaly-personal",
+                     help="Répertoire privé absolu hors dépôt")
+    commands = cli.add_subparsers(dest="action", required=True)
+    for action, help_text in (("check", "Contrôler un document v1 sans l’importer"),
+                              ("bind", "Préparer le rattachement privé d’une question à un lot"),
+                              ("import", "Importer un lot natif ou un dossier v1")):
+        command = commands.add_parser(action, help=help_text, allow_abbrev=False)
+        command.add_argument("file", type=Path)
+        if action in ("bind", "import"):
+            command.add_argument("--batch", required=action == "bind")
+            command.add_argument("--support", type=Path, required=action == "bind")
+        if action == "bind":
+            for option in ("baseline", "variant", "target", "question-id"):
+                command.add_argument("--" + option, required=True)
+            command.add_argument("--relevant", action="append", required=True)
+            command.add_argument("--witness", action="append", default=[])
+            command.add_argument("--dimension", choices=v1.DIMENSIONS, required=True)
+            command.add_argument("--loading", choices=v1.LOADING, required=True)
+            command.add_argument("--change", choices=v1.CHANGES, required=True)
+            command.add_argument("--output", type=Path, required=True)
+        if action == "import":
+            for option in ("question", "comparison", "original", "review"):
+                command.add_argument("--" + option, type=Path)
+    commands.add_parser("list", help="Distinguer observations et déclarations")
+    for action, help_text in (("show", "Retrouver un rapport et son état"),
+                              ("history", "Lister les révisions d’une question"),
+                              ("invalidate", "Consigner la perte de validité d’une preuve"),
+                              ("export", "Produire une copie figée, sans envoi"),
+                              ("web", "Ouvrir un serveur de lecture temporaire sur la boucle locale")):
+        command = commands.add_parser(action, help=help_text, allow_abbrev=False)
+        command.add_argument("dossier")
+        if action == "show":
+            command.add_argument("--revision", type=int)
+        if action == "export":
+            command.add_argument("--format", choices=("json", "t3"), default="json")
+            command.add_argument("--output", type=Path)
+    return cli
+
+
+def _write(path, content):
+    root = _root_path(Path(path).parent)
+    _private(root.lstat(), directory=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _private(os.fstat(directory), directory=True)
+        require(os.path.samestat(root.lstat(), os.fstat(directory)), "invalid_output")
+        with os.fdopen(os.open(path.name, flags, 0o600, dir_fd=directory), "wb") as target:
+            _private(os.fstat(target.fileno()))
+            target.write(content)
+            target.flush()
+            os.fsync(target.fileno())
+    finally:
+        os.close(directory)
+
+
+def run(args):
+    action = args.action
+    if action == "check":
+        return v1.check(read(args.file))
+    if action == "bind":
+        batch = fleet.select(read_bytes(args.file), args.batch)
+        support = read_bytes(args.support)
+        question = fleet.binding(batch, support, baseline=args.baseline, variant=args.variant,
+                                 relevant=args.relevant, witnesses=args.witness, target=args.target,
+                                 question_id=args.question_id, dimension=args.dimension,
+                                 loading=args.loading, change=args.change)
+        _, proof = fleet.project(batch, question, support)
+        require("binding_missing" not in proof["restrictions"], "invalid_binding")
+        _write(args.output, canonical(question))
+        return {"bound": True}
+    if action == "import":
+        prepared = imports.prepare(args.file, batch=args.batch, question=args.question, support=args.support,
+                                   comparison=args.comparison, original=args.original, review=args.review)
+        return store.public_receipt(imports.admit(args.home, prepared))
+    if action == "invalidate":
+        return store.public_receipt(imports.invalidate(args.home, args.dossier))
+    if action == "web":
+        from .web import serve
+        serve(args.home, args.dossier)
+        return None
+    with store.connection(args.home) as db:
+        if action == "list":
+            return store.inventory(db)
+        if action == "history":
+            return store.history(db, args.dossier)
+        revision = getattr(args, "revision", None)
+        require(revision is None or revision > 0, "invalid_revision")
+        data = store.load(db, args.dossier, revision)
+        if action == "show":
+            response = store.public_receipt(data)
+            if revision is not None:
+                current = store.load(db, args.dossier)
+                response["historical"] = current["report"]["report_sha256"] != data["report"]["report_sha256"]
+            return response
+    if args.format == "json":
+        v1.check(data["report"])
+        if not args.output:
+            return data["report"]
+        content = canonical(data["report"])
+    else:
+        from .views import render
+        require(args.output, "invalid_output")
+        content = render(data, compact=True)
+    _write(args.output, content)
+    return dict(format=args.format, report_sha256=data["report"]["report_sha256"], sent=False)
+
+
+def main(argv=None):
+    try:
+        result = run(parser().parse_args(argv))
+        if result is not None:
+            print(canonical(result).decode("utf-8"))
+        return 0
+    except Refusal as error:
+        code = str(error)
+    except (OSError, sqlite3.Error):
+        code = "invalid_storage_or_file"
+    except (TypeError, KeyError, ValueError, IndexError, OverflowError, RecursionError):
+        code = "invalid_document"
+    print("Evaly · " + code, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

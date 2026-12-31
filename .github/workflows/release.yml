@@ -96,10 +96,14 @@ jobs:
           if [ -z "$pre_release" ]; then pre_release="$DEFAULT_PRE_RELEASE"; fi
           bootstrap=()
           if [ -n "$INPUT_PRE_RELEASE" ]; then bootstrap+=(--bootstrap-pre-release); fi
+          event_args=()
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            event_args+=(--event-base "$BEFORE_SHA")
+          fi
           base_version_args=()
           if [ -n "$base_version" ]; then base_version_args+=(--base-version "$base_version"); fi
           uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python tools/release.py \
-            --head "$SOURCE_SHA" --base "$base" --pre-release "$pre_release" "${bootstrap[@]}" "${base_version_args[@]}" > release-decision.json
+            --head "$SOURCE_SHA" --base "$base" --pre-release "$pre_release" "${bootstrap[@]}" "${base_version_args[@]}" "${event_args[@]}" > release-decision.json
           version="$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c \
             'import json,sys; print(json.load(open(sys.argv[1]))["version"] or "")' release-decision.json)"
           if [ -z "$version" ]; then

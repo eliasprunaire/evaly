@@ -102,5 +102,60 @@ class WebBoundaryTests(unittest.TestCase):
                                         '\n'.join(content.fragments), re.IGNORECASE))
 
 
+class PersonalBoundary(unittest.TestCase):
+    def test_un_rapport_deux_projections_sans_identifiant_source(self):
+        from evaly_personal.imports import admit, prepare
+        from evaly_personal.application import page_for
+        from evaly_personal.views import render
+        from evaly_personal import verdict, pairs
+        from evaly_personal import views as local_views
+        examples = ROOT / 'evaly_personal' / 'examples'
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve() / 'registre'
+            data = admit(home, prepare(examples / 'fleet.jsonl', batch='atelier',
+                    question=examples / 'question.json', support=examples / 'protocol.txt'))
+            with patch.object(verdict, 'decide', side_effect=AssertionError('second calcul')), \
+                 patch.object(pairs, 'evaluate', side_effect=AssertionError('autre agrégation')):
+                web = page_for(home, data['dossier'], None, 'cibles').decode()
+                compact = render(data, compact=True).decode()
+            for page in (web, compact):
+                for required in ('Preuves insuffisantes', 'Local, non publié', '3/3',
+                                 'Référence', 'Variante', 'P01', 'réponse originale', '<details',
+                                 'Une seule situation a été répétée', 'Plusieurs fichiers ont changé',
+                                 'Au moins une fois', 'À chaque fois', '6 essais ciblés',
+                                 'Coût de la variante', 'Écart médian de durée', 'Temps humain mesuré',
+                                 'Temps humain de référence', 'Temps humain de la variante',
+                                 'Chargement observé', 'Barème historique non vérifié',
+                                 'Copie' if page == compact else 'Historique',
+                                 data['report']['computed_at'], data['report']['report_sha256']):
+                    self.assertIn(required, page)
+                self.assertEqual({data['report']['report_sha256']}, set(re.findall(r'[0-9a-f]{64}', page)))
+                for marker in ('secret-canari', 'atelier', 'cas-1', 'controle-de-lecture', str(temporary),
+                               '<script', 'privacy.js', 'onerror=', 'localStorage', 'indexedDB'):
+                    self.assertNotIn(marker, page)
+            self.assertNotIn('ci_logs', compact)
+            self.assertNotIn('Consulter les journaux', compact)
+            self.assertNotRegex(compact, r'(?:src|href)="(?:https?:|/)')
+            self.assertIn('Consulter les journaux', web)
+            self.assertIn('Code source', web)
+            self.assertNotIn('<style', web)
+            for name in ('web.py', 'views.py'):
+                self.assertNotRegex((ROOT / 'evaly_personal' / name).read_text(),
+                                    r'\b(sqlite3|urlopen|API_KEY|openrouter|privacy\.js)\b')
+            accepted = admit(home, prepare(examples / 'study.json', original=examples / 'execution.json',
+                                          review=examples / 'review.json'))
+            for markup in (page_for(home, accepted['dossier']), render(accepted, compact=True)):
+                html = markup.decode()
+                for part in ('Contrôles indépendants', 'Diagnostic', '0 défaut manqué sur 10',
+                             '0 faux rejet sur 10', '0 indéterminé', '0 illisible',
+                             '9 chargements sur 9', 'Avis limité aux situations vérifiées',
+                             'Le déclenchement en usage courant reste à évaluer'):
+                    self.assertIn(part, html)
+                self.assertEqual({accepted['report']['report_sha256']}, set(re.findall(r'[0-9a-f]{64}', html)))
+            self.assertEqual(set(verdict.REASONS), set(local_views.REASONS))
+            self.assertEqual(set(verdict.PROOFS), set(local_views.PROOFS))
+            self.assertEqual(set(pairs.LOSS_CODES), set(local_views.LOSSES))
+
+
 if __name__ == '__main__':
     unittest.main()

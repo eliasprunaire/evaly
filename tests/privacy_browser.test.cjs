@@ -132,7 +132,34 @@ approved = {'approved-index': views.render(dict(kind='references'), '').decode()
             'approved-api': views.render(dict(kind='references', category='api', q='API'), '').decode()}
 for identity in approved_ids:
     approved['approved-' + identity] = views.render(dict(kind='references', reference_id=identity), '').decode()
-print(json.dumps({**browser_views(),
+import tempfile
+from evaly_personal import imports as personal_imports, views as personal_views, web as personal_web
+from evaly_personal.application import page_for
+from tests.test_parcours_complet import ParcoursPersonnel
+from pathlib import Path
+with tempfile.TemporaryDirectory() as dossier:
+    home = Path(dossier).resolve() / 'lecture'
+    samples = ParcoursPersonnel.examples
+    fixture = personal_imports.prepare(samples / 'fleet.jsonl', batch='atelier',
+                question=samples / 'question.json', support=samples / 'protocol.txt')
+    receipt = personal_imports.admit(home, fixture)
+    local = {choice: page_for(home, receipt['dossier'], None, choice).decode()
+             for choice in ('cibles', 'toutes', 'pertes')}
+    local.update(t3=personal_views.render(receipt, compact=True).decode(),
+                 signature=receipt['report']['report_sha256'], policy=personal_web.CSP)
+    bundle, original, review = ParcoursPersonnel.materials(ParcoursPersonnel.dev_only_loss)
+    for name, value in (('lot', bundle), ('source', original), ('expertise', review)):
+        (home / name).write_text(json.dumps(value))
+    loss = personal_imports.admit(home, personal_imports.prepare(home / 'lot', original=home / 'source',
+                review=home / 'expertise', comparison=samples / 'comparison.json'))
+    local.update(loss=page_for(home, loss['dossier']).decode(),
+                 lossCopy=personal_views.render(loss, compact=True).decode(),
+                 lossDigest=loss['report']['report_sha256'])
+    current = personal_imports.invalidate(home, loss['dossier'])
+    local.update(old=page_for(home, loss['dossier'], 1).decode(),
+                 current=page_for(home, loss['dossier']).decode(),
+                 currentDigest=current['report']['report_sha256'])
+print(json.dumps({**browser_views(), 'personal': local,
                   'reference_search': reference_search, 'reference_notices': reference_notices,
                   'reference-referral': reference_referral, 'reference-empty': reference_empty,
                   'reference_help': reference_help, 'reference_help_result': reference_help_result,
@@ -164,7 +191,19 @@ print(json.dumps({**browser_views(),
   server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     res.setHeader('Cache-Control', 'no-store');
-    if (req.method === 'POST' && url.pathname !== '/evaluations-externes/aide') {
+    if (url.pathname === '/decision.css') {
+      res.setHeader('Content-Type', 'text/css');
+      res.end(readFileSync('evaly_personal/decision.css'));
+    } else if (['/decision', '/synthese', '/perte', '/avis', '/revision/1', '/actuel'].includes(url.pathname) ||
+               (url.pathname === '/' && url.searchParams.has('filtre'))) {
+      const pages = {'/synthese': 't3', '/perte': 'loss', '/avis': 'lossCopy',
+                     '/revision/1': 'old', '/actuel': 'current'};
+      const name = pages[url.pathname] || url.searchParams.get('filtre') || 'cibles';
+      const t3 = name === 't3' || name === 'lossCopy';
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (!t3) res.setHeader('Content-Security-Policy', rendered.personal.policy);
+      res.end(rendered.personal[name]);
+    } else if (req.method === 'POST' && url.pathname !== '/evaluations-externes/aide') {
       let raw = ''; for await (const chunk of req) raw += chunk;
       const body = req.headers['content-type']?.includes('application/json') ? JSON.parse(raw) : Object.fromEntries(new URLSearchParams(raw));
       posts.push({path: url.pathname, body});
@@ -249,6 +288,111 @@ async function pageFor(context) {
   });
   return page;
 }
+test('Evaly personnel : même avis, dépliants au clavier, preuves privées absentes de T3', async () => {
+  for (const [width, colorScheme] of [[390, 'light'], [390, 'dark'], [1280, 'light'], [1280, 'dark']]) {
+    const context = await browser.newContext({javaScriptEnabled: false, colorScheme, viewport: {width, height: 900}});
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(4000);
+      const urls = [], violations = [];
+      page.on('request', req => urls.push(req.url()));
+      page.on('console', msg => {if (msg.type() === 'error') violations.push(msg.text());});
+      await page.goto(origin + '/decision');
+      const identique = async (signature = rendered.personal.signature) => {
+        await page.evaluate(() => document.fonts.ready);
+        assert.equal(await page.locator('script').count(), 0);
+        const html = await page.content();
+        assert.ok(html.includes('Preuves insuffisantes'));
+        assert.ok(html.includes(signature));
+        assert.doesNotMatch(html, /secret-canari|privacy\.js|controle-de-lecture|cas-1|ci_logs/);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        assert.equal(await page.locator('summary, a').evaluateAll(nodes =>
+          nodes.filter(node => node.getBoundingClientRect().height > 0 && node.getBoundingClientRect().height < 44).length), 0);
+      };
+      await identique();
+      assert.equal(await page.locator('#preuves details').count(), 3);
+      assert.match(await page.locator('main').innerText(), /Une seule situation a été répétée/);
+      assert.deepEqual(await page.locator('.balances th').evaluateAll(nodes =>
+        nodes.filter(n => n.scrollWidth > n.clientWidth + 1).map(n => n.textContent)), []);
+      assert.equal(await page.locator('.ledger tbody tr:first-child td').allTextContents().then(x => x.join('/')), '3/0');
+      const trigger = page.locator('#P01 summary');
+      const measures = page.locator('.ledger .balances tbody tr');
+      assert.equal(await measures.count(), 5);
+      assert.ok(await measures.evaluateAll(nodes => nodes.every(n => {
+        n.scrollIntoView({behavior: 'instant'});
+        const {x, y, height} = n.getBoundingClientRect();
+        return height > 0 && n.contains(document.elementFromPoint(x + 12, y + height / 2));
+      })), 'La barre de titre ne doit cacher aucune mesure après défilement');
+      await trigger.focus();
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Shift+Tab');
+      assert.equal(await trigger.evaluate(n => document.activeElement === n && getComputedStyle(n).outlineStyle !== 'none'), true);
+      assert.equal(await page.getByText('Consulter les journaux', {exact: false}).first().isVisible(), true);
+      await identique();
+      mkdirSync('reports/personal', {recursive: true});
+      const avoided = page.locator('#P01 table').getByRole('row', {name: /Erreurs visées/});
+      assert.deepEqual(await avoided.locator('td').allTextContents(), ['1', '0']);
+      await page.screenshot({path: 'reports/personal/web-' + width + '-' + colorScheme + '.png', fullPage: true});
+      await page.getByText('Fiabilité par situation', {exact: true}).first().click();
+      assert.ok(await page.getByText('À chaque fois', {exact: true}).first().isVisible());
+      assert.deepEqual(await page.locator('.frequencies').first().locator('tbody td').allTextContents(),
+        ['Oui', 'Oui', 'Non', 'Non']);
+      await identique();
+      await page.getByRole('link', {name: 'Toutes (15)'}).click();
+      assert.equal(await page.locator('#preuves details').count(), 15);
+      await identique();
+      await page.getByRole('link', {name: 'Pertes (0)'}).click();
+      assert.equal(await page.locator('#preuves details').count(), 0);
+      await identique();
+      assert.ok(urls.every(url => url.startsWith(origin + '/') && !url.includes('privacy.js')));
+      urls.length = 0;
+      await page.goto(origin + '/synthese');
+      await identique();
+      const summary = page.getByText('Vérifier les paires', {exact: true});
+      await summary.focus();
+      await page.keyboard.press('Space');
+      assert.ok(await page.getByText('P01', {exact: true}).isVisible());
+      await page.getByText('Fiabilité par situation', {exact: true}).click();
+      assert.ok(await page.getByText('Au moins une fois', {exact: true}).first().isVisible());
+      await identique();
+      await page.getByText('Fiabilité par situation', {exact: true}).click();
+      assert.equal(await page.getByText('Consulter les journaux', {exact: false}).count(), 0);
+      assert.deepEqual(urls, [origin + '/synthese']);
+      assert.deepEqual(violations, []);
+      await page.screenshot({path: 'reports/personal/t3-' + width + '-' + colorScheme + '.png', fullPage: true});
+      for (const route of ['/perte', '/avis']) {
+        await page.goto(origin + route);
+        await identique(rendered.personal.lossDigest);
+        const html = await page.content();
+        assert.match(html, /Baisse de la note/);
+        assert.match(html, /Développement · 100 à 0/);
+        assert.match(html, /P01/);
+        assert.match(html, /GET propose une revue/);
+        if (route === '/perte') {
+          assert.equal(await page.locator('#preuves details').count(), 1);
+          await page.locator('#P01 summary').click();
+          const scores = await page.locator('#P01 table').getByRole('row', {name: /^Note /})
+            .locator('td').allTextContents();
+          assert.deepEqual(scores, ['100', '0']);
+          await identique(rendered.personal.lossDigest);
+          await page.screenshot({path: 'reports/personal/perte-' + width + '-' + colorScheme + '.png', fullPage: true});
+        } else {
+          await page.getByText('Vérifier les paires', {exact: true}).click();
+          assert.ok(await page.getByText('P01', {exact: true}).isVisible());
+          assert.equal(await page.locator('.arms').count(), 0);
+        }
+      }
+      await page.goto(origin + '/actuel');
+      await identique(rendered.personal.currentDigest);
+      await page.locator('#historique a[href="/revision/1"]').click();
+      await identique(rendered.personal.lossDigest);
+      assert.ok(await page.getByText('Révision historique.', {exact: false}).first().isVisible());
+      assert.deepEqual(violations, []);
+    } finally {await context.close();}
+  }
+});
+
 test('only complete verified archives are readable; JSON export retains the whole record', async () => {
   fixture();
   const context = await browser.newContext();
