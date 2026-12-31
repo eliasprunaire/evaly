@@ -1,5 +1,6 @@
 """Calculer la prochaine version produit depuis les commits Conventional Commits sans tags Git."""
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -21,7 +22,8 @@ RECEIPT_DESCRIPTION = re.compile(
 VERSION_ANCHOR_SHA = '8916fd524fe4491058c436025c143a737e7cf876'
 VERSION_ANCHOR = '0.44.12'
 
-# Ces chemins seuls ne suffisent jamais à rendre un commit privé.
+# Les chemins ne suffisent pas. Seules les transitions vérifiées de J1 sont exemptées.
+J1_REFERENCE = Path(__file__).with_name('release-j1.json')
 J1_COMPANIONS = frozenset({
     'tests/test_parcours_complet.py', 'tests/test_web_access.py',
     'tests/test_web_boundary.py', 'tests/test_runtime_bundle.py',
@@ -85,15 +87,54 @@ def next_level(messages_list):
     return None
 
 
-def _personal(paths):
-    return (any(path.startswith('evaly_personal/') for path in paths)
-            and all(path.startswith('evaly_personal/') or path in J1_COMPANIONS for path in paths))
+def _personal(changes):
+    """Exclure les fichiers privés et les seules adaptations partagées vérifiées de J1."""
+    shared = {path: raw for path, raw in changes.items() if not path.startswith('evaly_personal/')}
+    if not shared:
+        return bool(changes)
+    has_private = len(shared) < len(changes)
+    reference = shared.pop('tools/release-j1.json', None)
+    if not shared or shared.keys() - J1_COMPANIONS or not (has_private or reference):
+        return False
+
+    # Lire la référence du calculateur, pas celle que pourrait proposer --repo.
+    data = J1_REFERENCE.read_bytes()
+    approved = json.loads(data)
+    if (not isinstance(approved, dict) or set(approved) != {'initial', 'correction', 'combined'}
+            or not all(isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) for v in approved.values())):
+        raise ValueError('Référence de publication J1 invalide')
+    # Les modes et les deux objets de chaque chemin font partie de la preuve.
+    records = ''.join(f'{shared[path]}\0{path}\0' for path in sorted(shared))
+    digest = hashlib.sha256(records.encode('ascii')).hexdigest()
+    if reference is None:
+        return digest == approved['initial']
+    # La référence ne peut pas contenir sa propre empreinte. Seul son ajout exact
+    # est admis dans la correction du filtre ou dans le regroupement complet.
+    blob = subprocess.check_output(['git', 'hash-object', '--stdin'], input=data).decode('ascii').strip()
+    if reference != f':000000 100644 {"0" * 40} {blob} A':
+        return False
+    return digest == approved['correction'] or (has_private and digest == approved['combined'])
+
+
+def _changes(fields):
+    """Lire les paires en-tête brut et chemin de git --raw -z, sans détection de renommage."""
+    changes = {}
+    for raw in fields:
+        if not raw:
+            return changes
+        # Le premier en-tête suit le message du commit après un saut de ligne.
+        header = raw.removeprefix('\n')
+        path = next(fields, None)
+        if not header.startswith(':') or not path or path in changes:
+            raise ValueError('Changement Git invalide')
+        changes[path] = header
+    raise ValueError('Liste de changements Git incomplète')
 
 
 def _commits(repo, base, head, *, reverse=False):
     """Un seul parcours Git. Un chemin ne peut pas contenir NUL ni être vide."""
     args = ['git', '-C', str(repo), 'log', '--no-merges', '--no-show-signature',
-            '--no-notes', '--no-renames', '--name-only', '-z', '--format=%x00%s%x00%b']
+            '--no-notes', '--no-renames', '--raw', '--no-abbrev', '-z', '--format=%x00%s%x00%b']
     if reverse:
         args.append('--reverse')
     raw = subprocess.check_output([*args, f'{base}..{head}', '--'])
@@ -104,20 +145,12 @@ def _commits(repo, base, head, *, reverse=False):
         body = next(fields, None)
         if body is None:
             raise ValueError('Message Git incomplet')
-        paths = []
-        for path in fields:
-            if not path:
-                break
-            # Git sépare le format du premier nom par un seul saut de ligne.
-            paths.append(path if paths else path.removeprefix('\n'))
-        else:
-            raise ValueError('Liste de chemins Git incomplète')
-        yield subject, body, paths
+        yield subject, body, _changes(fields)
 
 
 def messages(repo, base, head, *, reverse=False):
-    return [(subject, body) for subject, body, paths in _commits(repo, base, head, reverse=reverse)
-            if subject and not _personal(paths)]
+    return [(subject, body) for subject, body, changes in _commits(repo, base, head, reverse=reverse)
+            if subject and not _personal(changes)]
 
 
 def _personal_event(repo, before, head):
@@ -126,15 +159,15 @@ def _personal_event(repo, before, head):
         raise ValueError('Impossible de délimiter l’envoi sur main')
     # La résolution d’une fusion peut à elle seule modifier le produit. À l’inverse,
     # deux commits publics peuvent se compenser et laisser les mêmes arbres.
-    raw = subprocess.check_output(['git', '-C', str(repo), 'diff', '--name-only', '--no-renames',
+    raw = subprocess.check_output(['git', '-C', str(repo), 'diff', '--raw', '--no-abbrev', '--no-renames',
                                    '--no-ext-diff', '-z', before, head, '--'])
-    paths = raw.decode('utf-8', 'surrogateescape').split('\0')[:-1]
-    if any(not path.startswith('evaly_personal/') and path not in J1_COMPANIONS for path in paths):
+    fields = iter(raw.decode('utf-8', 'surrogateescape').split('\0'))
+    changes = _changes(fields)
+    if next(fields, None) is not None:
+        raise ValueError('Différence Git invalide')
+    if changes and not _personal(changes):
         return False
-    commits = list(_commits(repo, before, head))
-    if not commits:
-        return not paths or _personal(paths)
-    return all(_personal(changes) for _, _, changes in commits)
+    return all(_personal(delta) for _, _, delta in _commits(repo, before, head))
 
 
 def source_version(repo, head):
