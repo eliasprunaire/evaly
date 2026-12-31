@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -274,12 +276,72 @@ class ReleaseTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             repo, base = self._init_release_repo(Path(tmp))
+            self.assertEqual(set(companions), release.J1_COMPANIONS)
             for path in companions:
                 (repo / path).parent.mkdir(parents=True, exist_ok=True)
                 (repo / path).write_text('accompagnement\n')
             self._git(repo, 'add', *companions)
             first = self._commit_file(repo, 'evaly_personal/rapport.py', '1\n', 'feat: tout J1')
+            # Les douze noms, même réunis, ne font pas approuver un contenu inconnu.
+            self.assertEqual('minor', release.decision(repo, first, base=base)['level'])
+            # Figer les trois transitions de cette fixture hors du dépôt examiné.
+            for path in ('tools/release.py', 'tests/test_release.py', 'docs/release.md'):
+                (repo / path).write_text('correction du filtre\n')
+                self._git(repo, 'add', path)
+            corrected_tree = self._git(repo, 'write-tree')
+
+            def fingerprint(start, end):
+                raw = subprocess.check_output([
+                    'git', '-C', str(repo), 'diff', '--raw', '--no-abbrev', '--no-renames',
+                    '-z', start, end, '--', *companions])
+                return hashlib.sha256(raw).hexdigest()
+
+            reference = Path(tmp) / 'reference.json'
+            fingerprints = {'initial': fingerprint(base, first),
+                            'correction': fingerprint(first, corrected_tree),
+                            'combined': fingerprint(base, corrected_tree)}
+            reference.write_text(json.dumps(fingerprints))
+            self.enterContext(patch.object(release, 'J1_REFERENCE', reference))
             self.assertIsNone(release.decision(repo, first, base=base)['version'])
+            marker = 'tools/release-j1.json'
+            (repo / marker).write_bytes(reference.read_bytes())
+            self._git(repo, 'add', marker)
+            combined = self._git(repo, 'write-tree')
+
+            def grouped(parent, tree=combined):
+                return self._git(repo, 'commit-tree', tree, '-p', parent, '-m', 'fix: regroupement')
+
+            correction, squash = grouped(first), grouped(base)
+            for start, head in ((first, correction), (base, correction), (base, squash)):
+                self.assertIsNone(release.decision(repo, head, base=start, event_base=start)['version'])
+            # Une référence endommagée ne doit pas provoquer la publication de J1.
+            with self.subTest(reference='invalide'):
+                reference.write_text(json.dumps(dict(fingerprints, initial='invalide')))
+                with self.assertRaises(ValueError):
+                    release.decision(repo, first, base=base)
+            reference.write_text(json.dumps(fingerprints))
+            # Mêmes chemins, une seule différence de contenu ou de mode. La référence
+            # proposée dans la plage ne peut pas se substituer à celle du calculateur.
+            for path in (*companions, marker):
+                with self.subTest(fichier=path):
+                    self._git(repo, 'read-tree', combined)
+                    (repo / path).write_text('correction publique\n')
+                    self._git(repo, 'add', path)
+                    altered = grouped(base, self._git(repo, 'write-tree'))
+                    self.assertEqual('patch', release.decision(repo, altered, base=base, event_base=base)['level'])
+            self._git(repo, 'read-tree', combined)
+            script = 'tools/release.py'
+            blob = self._git(repo, 'rev-parse', combined + ':' + script)
+            self._git(repo, 'update-index', '--cacheinfo', '100755', blob, script)
+            mode = grouped(base, self._git(repo, 'write-tree'))
+            self.assertEqual('patch', release.decision(repo, mode, base=base)['level'])
+            # Même destination mais état de départ différent sur un chemin partagé.
+            self._git(repo, 'read-tree', base)
+            old_blob = self._git(repo, 'rev-parse', first + ':' + script)
+            self._git(repo, 'update-index', '--add', '--cacheinfo', '100644', old_blob, script)
+            different = grouped(base, self._git(repo, 'write-tree'))
+            self.assertEqual('patch', release.decision(repo, grouped(different), base=different)['level'])
+            self._git(repo, 'read-tree', first)
             for index, message in enumerate(('fix: préciser', 'feat!: changement',
                                              'refactor(personal): extraire', 'perf: accélérer',
                                              'feat: modifier\n\nBREAKING CHANGE: rupture')):
@@ -307,6 +369,42 @@ class ReleaseTests(unittest.TestCase):
             self._git(repo, 'add', 'evaly_personal/a')
             other = self._commit_file(repo, 'tests/hors_liste.py', '3', 'feat: hors liste')
             self.assertEqual('minor', release.decision(repo, other, base=mixed)['level'])
+
+    def test_correctif_de_livraison_conserve_avec_ou_sans_regroupement_j1(self):
+        for path, before, after in (
+            ('tools/release.py', 'return patch + 2', 'return patch + 1'),
+            ('.github/workflows/release.yml', 'run: livrer', 'run: livrer --base "$base"'),
+        ):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                repo, anchor = self._init_release_repo(Path(tmp))
+                base = self._commit_file(repo, path, before, 'chore: état initial')
+                private = self._commit_file(repo, 'evaly_personal/rapport.py', '1', 'feat: privé')
+                subject = 'fix(release): corriger la livraison publique'
+                separate = self._commit_file(repo, path, after, subject)
+                tree = self._git(repo, 'rev-parse', separate + '^{tree}')
+                mixed = self._git(repo, 'commit-tree', tree, '-p', base, '-m', subject)
+                self.assertEqual('0.44.13', release.decision(repo, separate, base=private)['version'])
+                # Même point de départ, même arbre final et même correction.
+                for head in (separate, mixed):
+                    for event in (base, None):
+                        with self.subTest(grouped=head == mixed, event=event is not None):
+                            result = release.decision(repo, head, base=base, event_base=event)
+                            self.assertEqual(('patch', '0.44.13'), (result['level'], result['version']))
+                with patch.object(release, 'VERSION_ANCHOR_SHA', anchor):
+                    (repo / 'README.md').write_text('précision')
+                    self._git(repo, 'add', 'README.md')
+                    docs = self._git(repo, 'commit-tree', self._git(repo, 'write-tree'),
+                                     '-p', mixed, '-m', 'docs: précision')
+                    with self.subTest(calcul='plancher'):
+                        self.assertEqual('0.60.1', release.decision(
+                            repo, docs, base=base, event_base=mixed, base_version='0.60.0')['version'])
+                    # Même après un reçu, le calcul depuis l’ancre doit compter le correctif.
+                    (repo / 'benchmark/autre.py').write_text('valeur = 1')
+                    self._git(repo, 'add', 'benchmark/autre.py')
+                    next_fix = self._git(repo, 'commit-tree', self._git(repo, 'write-tree'),
+                                         '-p', docs, '-m', 'fix: autre')
+                    with self.subTest(calcul='ancre'):
+                        self.assertEqual('0.44.14', release.decision(repo, next_fix, base=mixed)['version'])
 
     def test_evenement_prive_ne_declenche_pas_le_correctif_public_en_attente(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -355,6 +453,14 @@ class ReleaseTests(unittest.TestCase):
                                  '-p', pending, '-p', parent, '-m', 'Fusion')
             closed = merge()
             self.assertIsNone(release.decision(repo, closed, base=base, event_base=pending)['version'])
+            for path in ('tools/release.py', '.github/workflows/release.yml'):
+                with self.subTest(resolution=path):
+                    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / path).write_text('résolution publique')
+                    self._git(repo, 'add', path)
+                    self.assertEqual('patch', release.decision(
+                        repo, merge(), base=base, event_base=pending)['level'])
+                    self._git(repo, 'read-tree', closed)
             (repo / 'benchmark/avant').write_text('résolution publique')
             self._git(repo, 'add', 'benchmark/avant')
             for commit in (merge(), merge(other)):
