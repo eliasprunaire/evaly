@@ -1,6 +1,6 @@
 # Évaluer une consigne hors ligne
 
-Evaly personnel compare des essais déjà réalisés. Il conserve les pièces utiles, signale les pertes et indique ce qui manque pour conclure. Une décision n’exécute rien. Le [parcours public](../README.md) reste indépendant.
+Evaly personnel compare des essais déjà réalisés et permet de vérifier ses règles sur des cas fictifs. Il conserve les pièces utiles, signale les pertes et indique ce qui manque pour conclure. Une décision n’exécute rien. Le [parcours public](../README.md) reste indépendant.
 
 ## Ouvrir un exemple
 
@@ -66,7 +66,7 @@ La commande, le Web, T3 et le document JSON reprennent le même `report_sha256`.
 uv run --offline --python 3.14.7 python -B -m evaly_personal --home "$registre" import evaly_personal/examples/study.json --original evaly_personal/examples/execution.json --review evaly_personal/examples/review.json
 ```
 
-Ce deuxième exemple donne **Garder** pour la modification chargée d’office dans les situations vérifiées. Il ne démontre ni le déclenchement courant ni la détection des régressions rares.
+Ce deuxième exemple donne **Garder** pour la modification chargée d’office dans les situations vérifiées. Sur trois situations réservées sans perte, la borne supérieure à 95 % atteint encore 63,2 %. Le déclenchement courant et les régressions rares restent à étudier.
 
 Pour simuler la perte de validité d’une pièce sur cet exemple, enregistrer une nouvelle révision. La commande conserve l’avis initial.
 
@@ -82,10 +82,57 @@ uv run --offline --python 3.14.7 python -B -m evaly_personal --home "$registre" 
 uv run --offline --python 3.14.7 python -B -m evaly_personal --home "$registre" show d-aa23f3a46bb38ff0de9677ff --revision 1
 ```
 
+## Répéter l’expérience sur les journaux de CI
+
+La répétition utilise des comportements programmés. Aucune commande ne lit un skill installé, ne lance un modèle, ne contacte GET ni ne démarre une campagne. Les heures de collecte, les réponses, les prix et les huit situations sont fictifs. **Les archives réelles de `ci-debug` restent insuffisantes pour conclure sur le paragraphe seul.**
+
+Utiliser le répertoire privé `registre` créé plus haut. La commande suivante rejoue le [corpus](ci_corpus.json). Un certificat `qualified` exige, pour chacun des cinq correcteurs, des réponses valides et des défauts injectés, sans défaut manqué, faux rejet, jugement indéterminé ni entrée illisible.
+
+```sh
+uv run --offline --python 3.14.7 python -B -m evaly_personal calibrate --output "$registre/certificat.json"
+```
+
+Préparer un nouveau dossier. Pour fixer des plafonds avant cette étape, ajouter `--limits` avec le chemin absolu d’un fichier privé contenant la liste `economic_limits`, par exemple `[{"metric":"elapsed_s","limit":9}]`. Les fichiers créés ont le mode `0600` et leurs dossiers le mode `0700`. Aucun fichier existant n’est remplacé.
+
+```sh
+uv run --offline --python 3.14.7 python -B -m evaly_personal prepare-ci --output "$registre/plan"
+```
+
+Le [plan](ci_protocol.py) fige les empreintes des deux versions de `ci-debug`, les contrats des outils et les références privées. Le texte commun demande les faits utiles sans donner la méthode. Seule la description de `ci_logs` diffère entre T0 et T1. Le contexte est daté. Un autre contexte exige un nouveau protocole.
+
+| Bras | Version du skill | Description de l’outil | Comparaison |
+| --- | --- | --- | --- |
+| A | S0, avant le paragraphe | T0 | Référence |
+| B | S1, avec le paragraphe | T0 | B moins A mesure le paragraphe seul |
+| C | S0 | T1 | C moins A mesure la description seule |
+| D | S1 | T1 | D moins C, puis moins l’écart B moins A, mesure l’interaction |
+
+La simulation commence par deux passages distincts de A. Elle compare ensuite les quatre bras à chargement imposé. Chacun couvre trois répétitions des mêmes huit situations. Les 48 essais A/A et les 96 essais croisés restent séparés. Le candidat reçoit la demande et les réponses des outils de son seul cas. Le correcteur conserve les références, les affectations et les critères. Les contrôles fictifs ne constituent pas une réserve inédite pour une campagne réelle.
+
+Le fichier `usage.json` propose séparément une observation du déclenchement spontané. Il inclut un témoin hors CI. La répétition ci-dessous ne le lance pas.
+
+```sh
+uv run --offline --python 3.14.7 python -B -m evaly_personal simulate-ci "$registre/plan/protocol.json" --certificate "$registre/certificat.json" --behavior compliant --output "$registre/essai"
+```
+
+Pour tester un échec, choisir un dossier neuf et remplacer `compliant` par `naive` (appels inutiles maintenus), `cautious` (lecture nécessaire omise), `invented` (cause inventée malgré un résultat correct) ou `noisy-aa` (fausse adoption). `observations.json` conserve les réponses et traces simulées. `simulation.json` donne les écarts entre les quatre bras. Le registre ne reçoit que les 48 observations A/B et les mesures de contrôle.
+
+```sh
+uv run --offline --python 3.14.7 python -B -m evaly_personal aa-check "$registre/essai/aa.json" --against "$registre/essai/study.json" --output "$registre/bruit.json"
+```
+
+```sh
+uv run --offline --python 3.14.7 python -B -m evaly_personal --home "$registre" import "$registre/essai/study.json" --original "$registre/essai/execution.json" --review "$registre/essai/review.json"
+```
+
+Utiliser le champ `dossier` du reçu avec `show`, `web` ou `export`. Les deux vues affichent le même encadré de simulation et le même détail **Variabilité et limites du résultat**. Le rapport portable porte la politique `paired-situations-simulation`. Un lecteur externe peut omettre cet identifiant dans son résumé. Garder l’original avec le résultat de toute relecture.
+
 ## Préparer ses propres pièces
 
 - **Fleet.** `bind --help` décrit les deux profils, les cas visés, les témoins, le changement et l’exposition. `bind` lie la question au lot, à ses cas, au contexte et au fichier choisi avec `--support`. À l’import, présenter les mêmes pièces. `--comparison` permet de vérifier en plus le bilan Fleet et ses exclusions avec la sérialisation historique. Une ancienne réponse absente reste invérifiable.
-- **GET.** `--original` désigne l’étude objective par essai. `--review` désigne séparément l’expertise choisie par l’opérateur. Elle engage le protocole, les jugements, la provenance des cas, les contrôles du correcteur et l’appréciation de la variabilité. `--comparison` ajoute le bilan correspondant. Même `eligible_for_review` ne décide de rien dans Evaly.
+- **GET.** `--original` désigne l’étude objective par essai. `--review` désigne séparément l’expertise choisie par l’opérateur. Elle engage le protocole, les jugements, la provenance des cas et les pièces de contrôle. `--comparison` ajoute le bilan correspondant. Même `eligible_for_review` ne décide de rien dans Evaly.
+- **Étalonnage.** Pour une nouvelle expertise, reporter `grader_sha256`, `calibration_sha256` et `calibration` du certificat. Evaly rejoue le corpus et confronte les trois champs. Le barème couvre un vocabulaire CI borné, en français et en anglais. Une formulation hors grammaire peut être refusée. La qualification ne mesure pas un taux d’erreur en production et n’authentifie pas les réponses d’une autre étude.
+- **Variabilité.** Inclure dans `aa` le lot A/A complet au format `sf/eval-evidence-bundle/v1`. Reprendre `status` dans `noise` et `aa_sha256` dans le champ homonyme. L’import refait le calcul. Un lot absent donne `unmeasured`. Une preuve incomplète ou divergente donne `inconclusive`. Les deux états bloquent une conclusion favorable. Un simple `clear` ne suffit jamais.
 - **Confiance.** L’opérateur vérifie l’origine des pièces, l’antériorité du protocole, l’indépendance des références et le sens des étiquettes. Evaly confronte les empreintes, les mesures et les affectations. Les empreintes seules ne prouvent pas ces faits. Une déclaration, un agrégat seul ou des répétitions du même cas ne créent aucune situation indépendante.
 - **Conservation.** Le registre par défaut se trouve dans `~/.evaly-personal`. Le répertoire et les sorties doivent rester privés et hors dépôt. Les répertoires exigent le mode `0700` et les fichiers créés utilisent `0600`. Evaly conserve des extraits structurés et des empreintes jusqu’à suppression autorisée. Il ne copie pas les commandes, les réponses brutes ni les autres lots du journal. Les originaux restent nécessaires si une nouvelle notation exige des éléments absents des extraits. Aucun chiffrement applicatif ne protège un compte local compromis.
 
@@ -102,9 +149,19 @@ Chaque paire de développement et de réserve compte. Une perte bloque la varian
 
 Les limites facultatives de `economic_limits` sont des objets `metric` et `limit`. Les métriques sont `cost_usd` et `elapsed_s`. Chaque limite concerne le total du bras variante, reprises comprises, fixé avant l’essai. Le dépassement strict bloque. Une limite applicable impossible à vérifier empêche de conclure favorablement. Aucune économie n’est requise. Les durées humaines doivent déjà exclure les chevauchements. Les jetons et le temps machine ne donnent ni le prix ni le temps humain.
 
+### Interpréter le bruit et l’incertitude
+
+Les profils A1 et A2 doivent être identiques à la référence A/B sauf leur rôle. Evaly vérifie aussi le contexte, les cas, les répétitions, le chargement et les trois empreintes effectives par paire. Des versions inconnues ou différentes rendent le témoin irrecevable. Sans `--against`, la commande mesure le bruit mais ne peut pas le comparer au bénéfice.
+
+Dans chaque direction, le contrôle compte les pertes et applique le critère de gain répété aux paires. Une fausse adoption, un contrôle défaillant ou une discordance de qualité bloque la conclusion. Pour chaque cas, la somme des variations absolues du nombre d’erreurs doit rester strictement inférieure au gain A/B si elle est non nulle. Un écart au plafond inférieur à la somme des variations absolues de coût ou de durée donne un avertissement. Le plafond initial reste le seul seuil économique.
+
+La borne unilatérale à 95 % compte une situation réservée en perte dès qu’une de ses paires régresse. Les témoins font partie de ce calcul. Le développement reste séparé. Pour zéro perte sur `n` situations indépendantes, la borne en pourcentage vaut `100 × (1 − 0,05^(1/n))`. Pour les autres cas, Evaly inverse la loi binomiale par bissection selon la [méthode exacte du NIST](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm). Une origine, une filiation, une qualification ou une couverture insuffisante laisse la borne inconnue.
+
+L’intervalle bilatéral de Clopper-Pearson du gain sans perte concerne uniquement les cibles réservées. Si les deux bras sont indépendants et les issues binaires équiprobables, 7 des 64 suites de trois paires donnent au moins deux gains sans perte. Avec des répétitions parfaitement corrélées, une des quatre paires possibles suffit. Pour `m` cibles indépendantes fixées à l’avance, le passage sur **toutes** les cibles a donc une probabilité respective de `(7/64)^m` ou `(1/4)^m`. Ces chiffres ne mesurent pas la fiabilité du système.
+
 ## Relire les contrats
 
-Les [exemples](examples/) et leurs [empreintes attendues](examples/expected.json) fixent les octets de sept documents. Les [contrôles négatifs](examples/refusals.json) donnent les mutations et les refus attendus. Le [parcours complet](../tests/test_parcours_complet.py) relie les pièces à leurs résultats.
+Les [exemples](examples/) et leurs [empreintes attendues](examples/expected.json) fixent les octets de huit documents. Le [verdict J1](examples/verdict.json) reste lisible sous la politique 1.0.0. Le [verdict avec contrôles](examples/assessed.json) utilise la politique 1.1.0. La lecture d’un ancien instantané ne le renote pas. Les [contrôles négatifs](examples/refusals.json) donnent les mutations et les refus attendus. Le [parcours complet](../tests/test_parcours_complet.py) relie les pièces à leurs résultats.
 
 - `sf/incident-handoff/v1` est une fiche inerte. `check` la vérifie sans créer d’essai.
 - `sf/eval-evidence-bundle/v1` distingue les essais et l’agrégat. Le producteur reste celui de l’exécution. Le relais figure dans `relayed_by`. Les fichiers `unbound.json` et `unbound-study.json` montrent deux transmissions sans protocole lié. La version d’un outil ne remplace pas celle du producteur.

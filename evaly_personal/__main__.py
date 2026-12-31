@@ -9,7 +9,7 @@ import sys
 from benchmark.storage import _private, _root_path
 
 from . import contracts as v1
-from . import fleet, imports, store
+from . import calibration, ci_protocol, fleet, imports, noise, simulation, store
 from .codec import Refusal, canonical, read, read_bytes, require
 
 
@@ -23,6 +23,21 @@ def parser():
     cli.add_argument("--home", type=Path, default=Path.home() / ".evaly-personal",
                      help="Répertoire privé absolu hors dépôt")
     commands = cli.add_subparsers(dest="action", required=True)
+    calibrate = commands.add_parser("calibrate", help="Rejouer les contrôles du barème CI hors ligne")
+    calibrate.add_argument("--output", type=Path, required=True)
+    aa = commands.add_parser("aa-check", help="Mesurer deux exécutions à conditions identiques")
+    aa.add_argument("file", type=Path)
+    aa.add_argument("--batch", help="Nom du lot natif Fleet")
+    aa.add_argument("--against", type=Path, help="Lot A/B dont la référence doit correspondre à A1 et A2")
+    aa.add_argument("--output", type=Path)
+    plan = commands.add_parser("prepare-ci", help="Préparer le plan fictif à quatre bras et le gabarit d’usage")
+    plan.add_argument("--limits", type=Path, help="Fichier privé des plafonds fixés avant la répétition")
+    plan.add_argument("--output", type=Path, required=True, help="Nouveau répertoire privé hors dépôt")
+    dry = commands.add_parser("simulate-ci", help="Répéter le plan sur des cas fictifs sans lancer de modèle")
+    dry.add_argument("file", type=Path)
+    dry.add_argument("--certificate", type=Path, required=True)
+    dry.add_argument("--behavior", choices=simulation.BEHAVIORS, default="compliant")
+    dry.add_argument("--output", type=Path, required=True, help="Nouveau répertoire privé hors dépôt")
     for action, help_text in (("check", "Contrôler un document v1 sans l’importer"),
                               ("bind", "Préparer le rattachement privé d’une question à un lot"),
                               ("import", "Importer un lot natif ou un dossier v1")):
@@ -76,8 +91,39 @@ def _write(path, content):
         os.close(directory)
 
 
+def _directory(path, documents):
+    root = _root_path(path)
+    root.mkdir(mode=0o700)
+    for name, value in documents.items():
+        _write(root / (name + ".json"), canonical(value))
+
+
 def run(args):
     action = args.action
+    if action == "calibrate":
+        result = calibration.certificate()
+        _write(args.output, canonical(result))
+        return result
+    if action == "aa-check":
+        doc = (fleet.project(fleet.select(read_bytes(args.file), args.batch))[0]
+               if args.batch else read(args.file))
+        result = noise.measure(doc, read(args.against) if args.against else None)
+        if args.output:
+            _write(args.output, canonical(result))
+        return result
+    if action == "prepare-ci":
+        limits = []
+        if args.limits:
+            _private(_root_path(args.limits.parent).lstat(), directory=True)
+            _private(args.limits.lstat())
+            limits = read(args.limits)
+        plan, usage = ci_protocol.prepare(limits)
+        _directory(args.output, {"protocol": plan, "usage": usage})
+        return dict(protocol_sha256=plan["protocol_sha256"], synthetic=True, authorizes_execution=False)
+    if action == "simulate-ci":
+        result, documents = simulation.simulate(read(args.file), args.behavior, read(args.certificate))
+        _directory(args.output, documents)
+        return result
     if action == "check":
         return v1.check(read(args.file))
     if action == "bind":
