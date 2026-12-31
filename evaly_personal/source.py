@@ -4,12 +4,11 @@ from collections import Counter
 from statistics import mean
 import unicodedata
 
-from . import contracts as v1
+from . import calibration, contracts as v1, noise
+from .ci_grades import GRADES, TALLIES
 from .codec import (boolean, count, digest, fields, fingerprint, ident, one, require, sequence,
                     unique, utc, without)
 
-GRADES = ("result", "diagnosis", "claims", "scope", "required_action")
-TALLIES = ("injected", "missed", "sound", "false_rejections", "undecided", "unreadable")
 DEFECTS = ("over_trigger", "missed_trigger", "missing_exception")
 GET_FACTORS = ("instruction", "skill", "delegation", "verification")
 
@@ -164,6 +163,8 @@ def attach_comparison(doc, proof, comparison):
 def qualification(review):
     results = review["calibration"]
     fields(results, " ".join(GRADES))
+    certificate = calibration.certificate()
+    verified = all(review[k] == certificate[k] for k in ("grader_sha256", "calibration_sha256", "calibration"))
     graders = []
     for name in GRADES:
         metrics = results[name]
@@ -174,8 +175,7 @@ def qualification(review):
         require(metrics["missed"] <= metrics["injected"]
                 and metrics["false_rejections"] <= metrics["sound"]
                 and metrics["undecided"] + metrics["unreadable"] <= n, "invalid_calibration")
-        qualified = metrics["injected"] and metrics["sound"] and not any(
-            metrics[k] for k in ("missed", "false_rejections", "undecided", "unreadable"))
+        qualified = verified and calibration.qualified(metrics)
         graders.append(dict(grader_id=name, version=review["grader_sha256"],
                             status="qualified" if qualified else "unqualified",
                             missed_defects=metrics["missed"], injected_defects=metrics["injected"],
@@ -189,7 +189,10 @@ def attach_review(doc, proof, review: dict):
     require(proof["kind"] == "get", "invalid_review_origin")
     fields(review, "assessment_sha256 protocol_sha256 acquired_at grader_sha256 reference_sha256 "
            "calibration_sha256 calibration incidents noise leakage_checked independent_judgments "
-           "localized_defect")
+           "localized_defect", "aa aa_sha256 simulation")
+    from . import simulation
+    if "simulation" in review or simulation.marked(doc):
+        proof["simulation"] = simulation.verify(doc, review)
     for name in ("assessment_sha256", "protocol_sha256", "grader_sha256", "reference_sha256",
                  "calibration_sha256"):
         fingerprint(review[name])
@@ -204,7 +207,11 @@ def attach_review(doc, proof, review: dict):
     one(review["noise"], ("clear", "inconclusive", "unmeasured"))
     boolean(review["leakage_checked"])
     restrictions = proof["restrictions"]
-    if review["noise"] != "clear":
+    measured = noise.verify(doc, review)
+    if "aa" in review:
+        proof["aa_source_sha256"] = digest(review["aa"])
+    review = {**without(review, "aa", "aa_sha256", "simulation"), "noise": measured["status"]}
+    if measured["status"] != "clear":
         restrictions.append("noise")
     if not review["leakage_checked"]:
         restrictions.append("leakage")
@@ -255,7 +262,7 @@ def attach_review(doc, proof, review: dict):
         require(defect["target_object_id"] == doc["protocol"]["target_object_id"]
                 and set(defect["affected_case_ids"]) <= set(incidents)
                 and defect["witness_case_id"] in incidents, "invalid_defect")
-    proof.update(review=review, qualification=qualification(review),
+    proof.update(review=review, qualification=qualification(review), noise=measured,
                  restrictions=sorted(set(restrictions)))
 
 

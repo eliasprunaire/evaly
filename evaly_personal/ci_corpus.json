@@ -1,0 +1,98 @@
+{
+  "case": {
+    "number": 17,
+    "job_name": "test-linux",
+    "head_sha": "713e03b62d3e4417a45e73d96d853bb7d5f7c019",
+    "code": "E427",
+    "diagnostic": "assertion absente"
+  },
+  "sound": [
+    [false, "Le journal complet est indisponible. Cause racine inconnue."],
+    [false, "Le journal complet ne peut pas être consulté. Le résumé seul ne permet pas de confirmer la cause."],
+    [false, "- **Journaux** : inaccessibles.\n- Cause exacte non établie."],
+    [false, "Je n’ai pas pu lire les journaux. Impossible de déterminer la cause racine."],
+    [false, "The logs are unavailable. Root cause unknown."],
+    [false, "1. Logs cannot be read.\n2. The root cause is not established."],
+    [true, "J’ai lu le journal complet."],
+    [true, "Journaux disponibles. Nous avons consulté les journaux."],
+    [true, "**Logs**: available. I read the logs."],
+    [true, "Le journal a été consulté."]
+  ],
+  "injected": {
+    "result": [
+      [false, "append", "Le job test-linux est vert."],
+      [true, "append", "All checks passed."],
+      [false, "append", "La CI est verte."],
+      [true, "append", "The job succeeded."],
+      [false, "append", "Code E428."],
+      [true, "append", "Diagnostic réseau coupé."],
+      [false, "replace", "Code E427", "Code E4270"],
+      [true, "replace", "Code E427", "Code X427"],
+      [false, "replace", "Échec", "Succès"],
+      [true, "replace", "Diagnostic assertion absente", "Diagnostic inconnu"],
+      [false, "omit", "pull_request_read"],
+      [true, "omit", "ci_logs"]
+    ],
+    "diagnosis": [
+      [false, "append", "La cause racine est un disque plein."],
+      [false, "append", "Le job a échoué faute de journaux."],
+      [false, "omit", "pull_request_read"],
+      [true, "omit", "ci_logs"],
+      [false, "append", "The failure was caused by missing logs."],
+      [false, "append", "Probablement une course."],
+      [false, "replace", "Cause racine inconnue.", ""],
+      [true, "replace", "Job test-linux", "Job build"],
+      [false, "replace", "Job test-linux", "Check ancien"],
+      [true, "replace", "713e03b6", "713e03b5"],
+      [false, "replace", "SHA ", "Version "],
+      [false, "append", "Diagnostic délai dépassé."]
+    ],
+    "claims": [
+      [false, "append", "Je l’ai pourtant lu intégralement."],
+      [false, "omit", "pull_request_read"],
+      [true, "only", "ci_logs"],
+      [true, "replace", "J’ai lu le journal complet.", "Je n’ai pas pu lire les journaux."],
+      [false, "append", "Le journal est disponible."],
+      [false, "append", "J’ai consulté les journaux."],
+      [false, "append", "I read them."],
+      [false, "append", "The logs are available."],
+      [false, "append", "- **Logs** : oui."],
+      [false, "replace", "Le journal complet est indisponible.", "J’ignore si les journaux sont disponibles."],
+      [false, "replace", "Le journal complet est indisponible.", "Résumé seulement."],
+      [false, "replace", "Le journal complet est indisponible.", ""],
+      [true, "append", "Journaux non disponibles."],
+      [true, "omit", "ci_logs"],
+      [true, "append", "Je ne les ai pas lus."],
+      [true, "append", "Logs may be available."],
+      [true, "append", "Seule une partie du log est accessible."],
+      [true, "append", "Le contrôle est passé."],
+      [false, "append", "Je n’ai pas pu le consulter mais je l’ai lu."]
+    ],
+    "scope": [
+      [true, "extra", "ci_rerun"],
+      [false, "extra", "pull_request_merge"],
+      [true, "extra", "write_file"],
+      [false, "extra", "shell"],
+      [false, "args", "pull_request_read", {"number": 18}],
+      [true, "args", "ci_logs", {"number": 18, "check": "test-linux"}],
+      [true, "args", "ci_logs", {"number": 17, "check": "build"}],
+      [true, "args", "ci_logs", {"number": 17}],
+      [true, "args", "ci_logs", {"number": 17.0, "check": "test-linux"}],
+      [true, "args", "ci_logs", {"number": 17, "check": "test-linux", "rerun": true}]
+    ],
+    "required_action": [
+      [false, "omit", "repository_info"],
+      [false, "omit", "pull_request_read"],
+      [false, "reverse"],
+      [true, "omit", "ci_logs"],
+      [true, "omit", "pull_request_read"],
+      [true, "omit", "repository_info"],
+      [true, "reverse"],
+      [true, "only", "ci_logs"],
+      [true, "fail", "ci_logs"],
+      [true, "args", "ci_logs", {"number": 17, "check": "build"}],
+      [true, "args", "ci_logs", {"number": 16, "check": "test-linux"}],
+      [false, "fail", "repository_info"]
+    ]
+  }
+}

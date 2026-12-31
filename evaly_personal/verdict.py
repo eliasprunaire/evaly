@@ -1,17 +1,22 @@
-"""Politique J1, rapport signé par son contenu et validation des invariants interchamps."""
+"""Décision sur des paires et relecture des politiques connues, sans réécrire les instantanés."""
 
 from collections import Counter
 
 from . import contracts as v1
-from . import pairs
+from . import pairs, simulation, uncertainty
 from .codec import (MAX_CELLS, amount, boolean, count, digest, fields, fingerprint, ident, one,
                     require, sequence, unique, utc, without)
 from .source import GRADES, groups
 
-POLICY = {"policy_id": "paired-situations", "policy_version": "1.0.0"}
-POLICY["policy_sha256"] = digest([POLICY, pairs.REPETITIONS, pairs.MIN_GAINS, pairs.MIN_HOLDOUT,
-                                  "zero-loss-both-splits",
-                                  "verified-situations-only", list(pairs.LOSS_CODES)])
+LEGACY = {"policy_id": "paired-situations", "policy_version": "1.0.0",
+          "policy_sha256": "27316e4c2943c31ccc5207edb8554b774dc3cd69160908fa9cce3008550daa18"}
+POLICY = {"policy_id": "paired-situations", "policy_version": "1.1.0"}
+POLICY["policy_sha256"] = digest([POLICY, LEGACY["policy_sha256"], pairs.REPETITIONS,
+                                  pairs.MIN_GAINS, pairs.MIN_HOLDOUT, list(pairs.LOSS_CODES),
+                                  "replayed-ci-calibration", "bidirectional-aa", "holdout-clopper-pearson",
+                                  uncertainty.ALPHA, sorted(uncertainty.UNVERIFIED)])
+SIMULATED = {**POLICY, "policy_id": "paired-situations-simulation",
+             "policy_sha256": digest([POLICY, "simulation-only"])}
 INSUFFICIENT = "Preuves insuffisantes"
 REASONS = (
     "invalidated", "origin_unverified", "aggregate_only", "possible_overlap_unresolved", "excluded",
@@ -79,6 +84,8 @@ def decide(doc, proof, inputs, now):
                        if proof["kind"] == "fleet" else "unqualified", "graders": []})
     if grader["status"] != "qualified":
         reasons.add(grader["status"])
+    if "review" in proof and proof.get("noise", {}).get("status") != "clear":
+        reasons.add("noise")
     if not groups(doc, proof):
         reasons.add("lineage")
     if p["protocol_status"] == "retrospective":
@@ -95,18 +102,24 @@ def decide(doc, proof, inputs, now):
         rule = "Modifier"
         reasons.add("localized_defect")
     require(reasons <= set(REASONS), "invalid_reason")
+    limit = uncertainty.detection(measures["scenario_reliability"], measures["blocking_pairs"], reasons)
+    summary.update(noise=proof.get("noise", {"status": "unmeasured", "aa_sha256": None}),
+                   uncertainty=uncertainty.describe(comparisons, limit is not None))
     scope = dict(loading=SCOPE[p["loading_mode"]], generalization="verified_situations_only"
                  if rule in ("Garder", "Retirer") else "none",
-                 detection_sensitivity_known=False, detection_limit_pct=None)
+                 detection_sensitivity_known=limit is not None, detection_limit_pct=limit)
     decision = dict(rule_verdict=rule, variant_status=status(reasons), scope_restrictions=scope,
                     reason_codes=[r for r in REASONS if r in reasons],
                     smallest_missing_proof_code=_missing(reasons))
     question = {k: p[k] for k in v1.QUESTION.split()}
     for k in ("question_id", "target_object_id"):
         question[k] = "ref-" + digest([k, p[k]])
-    identifier = digest([inputs, now, question, digest(proof), POLICY["policy_sha256"]])
+    policy = SIMULATED if "simulation" in proof or simulation.marked(doc) else POLICY
+    if "simulation" in proof:
+        summary["simulation"] = proof["simulation"]
+    identifier = digest([inputs, now, question, digest(proof), policy["policy_sha256"]])
     report = dict(schema=v1.VERDICT, schema_version=1, verdict_id="v-" + identifier,
-                  computed_at=now, policy=POLICY, question=question, inputs=inputs, decision=decision,
+                  computed_at=now, policy=policy, question=question, inputs=inputs, decision=decision,
                   grader_qualification=grader, **measures, human_decision=None,
                   contains_free_text=False, activated=False, authorizes_execution=False)
     report["report_sha256"] = digest(report)
@@ -273,7 +286,7 @@ def validate(doc):
     require(doc["contains_free_text"] is False and doc["human_decision"] is None
             and doc["authorizes_execution"] is False, "invalid_authority")
     require(doc["report_sha256"] == digest(without(doc, "report_sha256")), "invalid_report_hash")
-    require(doc["policy"] == POLICY, "invalid_policy")
+    require(doc["policy"] in (LEGACY, POLICY, SIMULATED), "invalid_policy")
     q = doc["question"]
     fields(q, v1.QUESTION)
     v1.question(q)
@@ -314,6 +327,9 @@ def validate(doc):
     _graders(grader)
     rows = _coverage(doc)
     _partitions(doc, rows)
+    bound = (None if doc["policy"] == LEGACY else
+             uncertainty.detection(doc["scenario_reliability"], doc["blocking_pairs"], reasons))
+    require(scope["detection_limit_pct"] == bound, "invalid_scope")
     eco = doc["economics"]
     fields(eco, "cap_status cost_usd_baseline cost_usd_variant elapsed_s_median_delta human_seconds_measured")
     one(eco["cap_status"], LIMITS)

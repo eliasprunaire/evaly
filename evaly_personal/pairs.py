@@ -136,6 +136,22 @@ def _checks(a, b, plan, witness, causes, reasons):
         reasons.add("no_exposure")
 
 
+def compare(a, b, plan, witness, target, reasons):
+    """Un même critère par paire pour la décision A/B et le témoin A/A."""
+    causes = losses(a, b)
+    _checks(a, b, plan, witness, causes, reasons)
+    gain = target and not causes and _known_drop(a["outcome"]["target_errors"], b["outcome"]["target_errors"])
+    if gain and plan["change_kind"] != "remove" and b["outcome"]["skill_loaded"] is not True:
+        reasons.add("no_exposure")
+        gain = False
+    return causes, gain
+
+
+def repeated(k, gains, development, independent):
+    return (k == REPETITIONS and len(independent) >= MIN_HOLDOUT
+            and all(gains[c] >= MIN_GAINS for c in development))
+
+
 def _conditions(profiles, plan, reasons):
     if not all(profiles):
         reasons.add("binding_missing")
@@ -276,8 +292,7 @@ def evaluate(doc, proof, reasons):
             part["paired_ok"] += 1
             if a["elapsed_s"] is not None and b["elapsed_s"] is not None:
                 delays.append(_money(str(b["elapsed_s"])) - _money(str(a["elapsed_s"])))
-            causes = losses(a, b)
-            _checks(a, b, plan, witness, causes, reasons)
+            causes, gain = compare(a, b, plan, witness, target, reasons)
             _exposure(a, b, plan, profiles, reasons)
             if causes:
                 faults[cid].update(causes)
@@ -286,13 +301,9 @@ def evaluate(doc, proof, reasons):
                     part[flag + "_losses"] += int(flag + "_loss" in causes)
                 pair["causes"] = sorted(causes)
                 blocks.append(dict(case_id=ref, repetition=rep, split=split, reason_codes=pair["causes"]))
-            if (target and not causes and _known_drop(a["outcome"]["target_errors"],
-                                                      b["outcome"]["target_errors"])):
-                if plan["change_kind"] != "remove" and b["outcome"]["skill_loaded"] is not True:
-                    reasons.add("no_exposure")
-                else:
-                    gains[cid] += 1
-                    pair["gain"] = True
+            if gain:
+                gains[cid] += 1
+                pair["gain"] = True
         if (target and split == "holdout" and gains[cid] >= MIN_GAINS
                 and case["incident_group_id"] and "lineage" not in reasons):
             independent.add(case["incident_group_id"])
@@ -305,8 +316,7 @@ def evaluate(doc, proof, reasons):
         reasons.add("dev_missing")
     if not stats["holdout"]["paired_ok"]:
         reasons.add("holdout_missing")
-    if (k != REPETITIONS or len(independent) < MIN_HOLDOUT
-            or any(gains[c] < MIN_GAINS for c in development)):
+    if not repeated(k, gains, development, independent):
         reasons.add("not_repeated")
     if cov["missing"] or cov["incidents"] or cov["infra"]:
         reasons.add("incomplete")
@@ -344,8 +354,8 @@ def evaluate(doc, proof, reasons):
     if defect:
         witness_id = defect["witness_case_id"]
         affected = set(defect["affected_case_ids"])
-        repeated = [{cause for cause, n in faults[c].items() if n >= MIN_GAINS} for c in affected]
+        recurring_faults = [{cause for cause, n in faults[c].items() if n >= MIN_GAINS} for c in affected]
         localized = (witness_id in witnesses and not faults.get(witness_id) and not affected & witnesses
-                     and bool(set.intersection(*repeated)))
+                     and bool(set.intersection(*recurring_faults)))
     return (dict(coverage=cov, partitions=stats, scenario_reliability=reliability,
                  blocking_pairs=blocks, economics=eco), summary, pairs, localized)

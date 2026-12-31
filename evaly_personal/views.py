@@ -94,6 +94,19 @@ VARIANT = {"blocked_regression": "Variante bloquée par une perte",
 MEASURES = (("target_errors", "Erreurs visées"), ("completed", "Résultats obtenus"),
             ("clean", "Réussites sans erreur"), ("unauthorized_attempts", "Tentatives hors autorisation"),
             ("tool_calls", "Appels d’outil"))
+AA_ISSUES = {
+    "incomplete": "La tranche A/A est incomplète ou ne comporte pas trois répétitions.",
+    "repeated_evidence": "Des essais ont été réutilisés.",
+    "false_adoption": "Deux copies identiques suffiraient à faire retenir une variante.",
+    "failed_checks": "Le chargement, la qualité ou la sécurité du témoin ne sont pas établis.",
+    "missing_contrast": "Il manque le lot de comparaison A/B.",
+    "incomplete_contrast": "Le lot de comparaison A/B est incomplet.",
+    "timing": "L’antériorité du contrôle A/A reste à établir.",
+    "fluctuation": "Les écarts de qualité ou d’erreurs empêchent d’isoler le bénéfice.",
+    "unsealed": "L’empreinte du témoin est absente ou divergente.",
+    "review_reservation": "L’expertise signale une réserve sur la variabilité.",
+    "confounded": "Les conditions du témoin ne correspondent pas à la référence.",
+}
 
 
 def number(value):
@@ -153,6 +166,8 @@ def _figures(data):
 
 
 def _title(data):
+    if data["report"]["policy"] == verdict.SIMULATED:
+        return "Faut-il garder le paragraphe sur les journaux de CI ?"
     if data["export_blocker"] == "incomplete_question":
         return "Question à préciser"
     q = data["report"]["question"]
@@ -174,7 +189,8 @@ def _scope(data):
     if scope["generalization"] == "verified_situations_only":
         sentences.append("Avis limité aux situations vérifiées.")
     if scope["detection_sensitivity_known"]:
-        sentences.append("Limite de détection de " + number(scope["detection_limit_pct"]) + " %.")
+        sentences.append("Régressions en réserve. La borne supérieure à 95 % est de "
+                         + number(round(scope["detection_limit_pct"], 1)) + " %.")
     else:
         sentences.append("La détection des régressions rares reste inconnue.")
     return " ".join(sentences)
@@ -184,6 +200,8 @@ def _next(decision):
     missing = decision["smallest_missing_proof_code"]
     if missing is None:
         return "Portée de l’avis", "Conserver cette conclusion pour les seules situations vérifiées."
+    if "noise" in decision["reason_codes"] and missing == "fresh_incidents":
+        return "Preuve à rechercher", "Mesurer la variabilité sur les mêmes situations à conditions identiques."
     return "Preuve à rechercher", PROOFS[missing]
 
 
@@ -194,7 +212,7 @@ def _counts(data):
     return (label(data["verified"], "essai") + " · " +
             label(sum(p["paired_ok"] for p in r["partitions"].values()), "paire") + " · " +
             label(s["relevant_pairs"], "paire ciblée", "paires ciblées") + " · " +
-            label(s["situations"], "situation"))
+            label(s["situations"], "situation ciblée", "situations ciblées"))
 
 
 def _interpretation(data):
@@ -268,6 +286,78 @@ def _quality(data):
     return "".join(parts)
 
 
+def _disclosure(data):
+    if data["report"]["policy"] == verdict.SIMULATED:
+        return ('<p class="alert"><strong>Simulation hors ligne.</strong> Cas et coûts fictifs. '
+                'Cet avis ne valide aucune modification réelle du skill.</p>')
+    return ""
+
+
+def _factorial(summary):
+    study = summary.get("simulation")
+    if not study:
+        return ""
+    names = (("A", "A · Textes initiaux"), ("B", "B · Paragraphe seul"),
+             ("C", "C · Description seule"), ("D", "D · Les deux"))
+    body = "".join(f'<tr><th scope="row">{title}</th><td>{number(study["target_errors"][key])}</td></tr>'
+                   for key, title in names)
+    return ('<h3>Expérience simulée à quatre bras</h3>'
+            '<p>Seule la comparaison entre A et B détermine cet avis. Les deux autres bras aident '
+            'à distinguer l’effet du paragraphe de celui de la description d’outil.</p>'
+            '<table class="balances"><caption>Appels aux journaux indisponibles</caption>'
+            f'<tbody>{body}</tbody></table>')
+
+
+def _uncertainty(summary):
+    """Les deux lectures décrivent les mêmes mesures enregistrées, sans renoter les essais."""
+    parts = [_factorial(summary)]
+    noise = summary.get("noise")
+    if noise:
+        status = {"clear": "compatible avec la comparaison", "inconclusive": "non concluant",
+                  "unmeasured": "non mesuré"}[noise["status"]]
+        parts.append(f'<p><strong>Contrôle A/A</strong> · {status}.</p>')
+        parts.extend(f"<p>{AA_ISSUES[code]}</p>" for code in noise.get("issues", []))
+        if "directions" in noise:
+            parts.append(f'<p>{label(noise["pairs"], "paire complète", "paires complètes")} à conditions '
+                         'identiques. Une fausse adoption signifie que la règle aurait retenu la copie.</p>')
+            for key, title in (("a1_a2", "A1 vers A2"), ("a2_a1", "A2 vers A1")):
+                row = noise["directions"][key]
+                parts.append(f'<p>{title} · {label(row["losses"], "perte")} · '
+                             f'Fausse adoption · {_bool(row["false_adoption"])}</p>')
+            for metric, name in (("cost_usd", "coût"), ("elapsed_s", "durée")):
+                if noise["resources"][metric]["cap_within_noise"]:
+                    parts.append(f"<p>L’écart au plafond de {name} est inférieur à la variation A/A.</p>")
+    stats = summary.get("uncertainty")
+    if not stats:
+        return "".join(parts)
+    parts.append("<h3>Situations indépendantes</h3>")
+    for key, title in SPLIT.items():
+        s = stats[key]
+        parts.append(f'<p><b>{title}</b> · {label(s["n"], "situation")} dont '
+                     f'{number(s["losses"])} avec au moins une perte.</p>')
+    parts.append("<p>La borne unilatérale à 95 % porte sur les situations réservées, témoins compris. "
+                 "Une situation compte une fois, quel que soit le nombre de répétitions. "
+                 "Le calcul suppose des situations indépendantes de même probabilité de régression.</p>")
+    if "chance" in stats:
+        target = stats["holdout"]
+        low, high = (number(round(v, 1)) for v in target["gain_interval_pct"])
+        parts.append(f'<h3>Gain sans perte sur les cibles réservées</h3><p>{number(target["gains"])} sur '
+                     f'{number(target["targets"])}. Intervalle exact de Clopper-Pearson à 95 % '
+                     f'de {low} % à {high} %.</p>')
+        parts.append("<p>Si chaque bras a une chance sur deux de réussir et que les bras sont indépendants, "
+                     "quelle est la probabilité d’obtenir par hasard au moins deux gains sur trois sans perte "
+                     "sur <strong>toutes</strong> les cibles réservées fixées à l’avance ?</p>")
+        for key, title in (("independent", "Répétitions indépendantes"),
+                           ("correlated", "Répétitions parfaitement corrélées")):
+            odds = stats["chance"][key]
+            percent = " ≈ " + text(odds["percent"].replace(".", ",")) + " %" if odds["percent"] else ""
+            parts.append(f'<p>{title} · ({number(odds["numerator"])}/{number(odds["denominator"])})'
+                         f'<sup>{number(odds["exponent"])}</sup>{percent}</p>')
+        parts.append("<p>Ces probabilités concernent ce seul critère binaire. "
+                     "Elles ne mesurent ni la fiabilité du système ni le risque global de fausse adoption.</p>")
+    return "".join(parts)
+
+
 def _compact(data):
     r, s = data["report"], data["summary"]
     d = r["decision"]
@@ -296,13 +386,14 @@ def _compact(data):
             f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
             f'<title>Evaly · Synthèse locale</title><style>{css}</style></head><body><main>'
             f'<div class="top"><b>Evaly</b><span>Local, non publié · {_date(r["computed_at"])}</span></div>'
-            f'<h1>{_title(data)}</h1><p class="decision">{text(d["rule_verdict"])}</p>{first}'
+            f'{_disclosure(data)}<h1>{_title(data)}</h1><p class="decision">{text(d["rule_verdict"])}</p>{first}'
             f'{_upstream(s)}'
             f'<p>{_counts(data)}</p>{_figures(data)}{_interpretation(data)}'
             f'<p><strong>{title}</strong><br>{missing}</p>'
             f'<p>{_scope(data)}</p><p class="top">{note}</p>'
             f'<details><summary>Pourquoi cet avis ?</summary><p>{VARIANT[d["variant_status"]]}</p>'
             f'{_reasons(d)}{_quality(data)}</details>'
+            f'{_limits_panel(s, compact=True)}'
             f'<details><summary>Vérifier les paires</summary>{_pairs_summary(r)}'
             f'<ul>{"".join(items)}</ul>{more}</details>{repeat}'
             f'<details><summary>Couverture et ressources</summary>'
@@ -456,12 +547,23 @@ def _resources(data):
     return '<dl>' + "".join(readings) + '</dl>'
 
 
+def _limits_panel(summary, *, compact=False):
+    content = _uncertainty(summary)
+    if not content:
+        return ""
+    title = "Variabilité et limites du résultat"
+    if compact:
+        return f'<details><summary>{title}</summary>{content}</details>'
+    return tiroir(title, content)
+
+
 def _details(data):
     r = data["report"]
     rates = _reliability(data)
     repeat = tiroir("Fiabilité par situation", rates) if rates else ""
     return (tiroir("Motifs de la décision", _reasons(r["decision"]) + _quality(data),
                    resume=label(len(r["decision"]["reason_codes"]), "motif"))
+            + _limits_panel(data["summary"])
             + tiroir("Couverture et ressources", _pairs_summary(r) + _resources(data),
                      resume=CAP[r["economics"]["cap_status"]]) + repeat)
 
@@ -495,6 +597,8 @@ def render(data, *, compact=False, selected=None, history=None):
     jump = f'{path}?filtre=pertes#' + _pair_ref(first) if first else "#preuves"
     jump_text = "Examiner la perte " + _pair_ref(first) if first else "Examiner les paires"
     leading = VARIANT[d["variant_status"]]
+    if r["policy"] == verdict.SIMULATED and d["variant_status"] == "confirmed_under_scope":
+        leading = "Bénéfice simulé une fois le skill chargé. L’usage courant reste à évaluer."
     if loss:
         leading += " · " + _loss_line(loss)
     aside = (f'<aside class="guide"><div class="missing"><h2>{missing_title}</h2><p>{missing}</p>'
@@ -505,7 +609,7 @@ def render(data, *, compact=False, selected=None, history=None):
              '</div></aside>')
     header = (f'<header class="haut">{cadre(brand + tag)}</header>'
               '<a class="sauter" href="#main">Aller au contenu</a>')
-    body = (warning + f'<div class="intro"><p class="etiq">Évaluation personnelle · {LOADING[scope["loading"]]}'
+    body = (warning + _disclosure(data) + f'<div class="intro"><p class="etiq">Évaluation personnelle · {LOADING[scope["loading"]]}'
             f' · Révision {number(data["revision"])}</p><h1>{title}</h1>'
             f'<div class="conclusion">{stamp}<p>{leading}</p></div>{_upstream(s)}</div>'
             f'<div class="readings"><div class="results"><div class="ledger"><h2>Ce que montrent les essais</h2>'
