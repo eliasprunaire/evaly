@@ -209,6 +209,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('evaly/release-receipt', release_doc)
         self.assertIn('receipt_version', workflow)
         self.assertIn('--base-version', workflow)
+        self.assertIn('if [ "$GITHUB_EVENT_NAME" = "push" ]', workflow)
+        self.assertIn('--event-base "$BEFORE_SHA"', workflow)
+        self.assertIn('"${event_args[@]}"', workflow)
+        self.assertIn('--event-base', release_doc)
         self.assertIn(
             "if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.eligible == 'true' && needs.deploy.result == 'success' }}",
             workflow,
@@ -258,6 +262,103 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("'tag'", source)
         self.assertNotIn('refs/tags', source)
         self.assertIn('VERSION_ANCHOR_SHA', source)
+
+
+    def test_j1_prive_et_regroupement_sans_version_avec_et_sans_ancre(self):
+        companions = (
+            'tests/test_parcours_complet.py', 'tests/test_web_access.py',
+            'tests/test_web_boundary.py', 'tests/test_runtime_bundle.py',
+            'tests/test_release.py', 'tests/privacy_browser.test.cjs',
+            'pyrightconfig.json', '.github/workflows/ci.yml', '.github/workflows/release.yml',
+            '.agents/workflow.toml', 'tools/release.py', 'docs/release.md',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = self._init_release_repo(Path(tmp))
+            for path in companions:
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text('accompagnement\n')
+            self._git(repo, 'add', *companions)
+            first = self._commit_file(repo, 'evaly_personal/rapport.py', '1\n', 'feat: tout J1')
+            self.assertIsNone(release.decision(repo, first, base=base)['version'])
+            for index, message in enumerate(('fix: préciser', 'feat!: changement',
+                                             'refactor(personal): extraire', 'perf: accélérer',
+                                             'feat: modifier\n\nBREAKING CHANGE: rupture')):
+                last = self._commit_file(repo, 'evaly_personal/ligne\nprivée', str(index), message)
+                self.assertIsNone(release.decision(repo, last, base=base, event_base=base)['version'])
+            self._git(repo, 'rm', '--cached', 'evaly_personal/rapport.py')
+            self._git(repo, 'commit', '-m', 'fix: retrait du fichier privé')
+            last = self._git(repo, 'rev-parse', 'HEAD')
+            self.assertIsNone(release.decision(repo, last, base=base)['version'])
+            public = self._commit_file(repo, 'benchmark/main.py', '1', 'fix(personal): produit')
+            self.assertEqual('0.44.13', release.decision(repo, public, base=base, event_base=base)['version'])
+            with patch.object(release, 'VERSION_ANCHOR_SHA', base):
+                self.assertEqual('0.44.13', release.decision(repo, public, base=last)['version'])
+                self.assertEqual('0.60.1', release.decision(
+                    repo, public, base=base, base_version='0.60.0', event_base=base)['version'])
+                manual = release.decision(repo, last, base=base, pre_release='alpha.1', bootstrap_pre_release=True)
+                self.assertEqual('0.45.0-alpha.1', manual['version'])
+            companion = self._commit_file(repo, 'tools/release.py', 'seul', 'fix: outil seul')
+            self.assertEqual('patch', release.decision(repo, companion, base=public)['level'])
+            (repo / 'evaly_personal/a').write_text('privé')
+            self._git(repo, 'add', 'evaly_personal/a')
+            mixed = self._commit_file(repo, 'benchmark_web/site.py', '2', 'feat(personal): mixte')
+            self.assertEqual('minor', release.decision(repo, mixed, base=companion, event_base=companion)['level'])
+            (repo / 'evaly_personal/a').write_text('privé modifié')
+            self._git(repo, 'add', 'evaly_personal/a')
+            other = self._commit_file(repo, 'tests/hors_liste.py', '3', 'feat: hors liste')
+            self.assertEqual('minor', release.decision(repo, other, base=mixed)['level'])
+
+    def test_evenement_prive_ne_declenche_pas_le_correctif_public_en_attente(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = self._init_release_repo(Path(tmp))
+            public = self._commit_file(repo, 'a.txt', '1', 'fix: correctif non livré')
+            first = self._commit_file(repo, 'evaly_personal/a', '2', 'feat: étude privée')
+            private = self._commit_file(repo, 'evaly_personal/a', '3', 'perf: étude privée')
+            docs = self._commit_file(repo, 'README.md', 'a', 'docs: exemple')
+            with patch.object(release, 'VERSION_ANCHOR_SHA', base):
+                for before in (public, first):
+                    wait = release.decision(repo, private, base=base, event_base=before)
+                    self.assertIsNone(wait['level'])
+                    self.assertIsNone(wait['version'])
+                self.assertEqual('0.44.13', release.decision(repo, private, base=base, event_base=base)['version'])
+                self.assertEqual('0.44.13', release.decision(repo, docs, base=base, event_base=private)['version'])
+                self.assertIsNone(release.decision(repo, docs, base=public, event_base=private)['version'])
+                for invalid in ('', '0' * 40, '1' * 40, docs, private, 'HEAD^'):
+                    with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                        release.decision(repo, private, base=base, event_base=invalid)
+            # Une sortie du périmètre puis un retour touchent le produit, même à arbres identiques.
+            self._git(repo, 'mv', 'evaly_personal/a', 'benchmark/publique')
+            self._git(repo, 'commit', '-m', 'fix(personal): rendre public')
+            moved = self._git(repo, 'rev-parse', 'HEAD')
+            self._git(repo, 'mv', 'benchmark/publique', 'evaly_personal/a')
+            self._git(repo, 'commit', '-m', 'fix(personal): rendre privé')
+            back = self._git(repo, 'rev-parse', 'HEAD')
+            for before, after in ((docs, moved), (moved, back), (docs, back)):
+                self.assertEqual('patch', release.decision(repo, after, base=before, event_base=before)['level'])
+
+    def test_fusion_privee_et_resolution_qui_modifie_le_produit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = self._init_release_repo(Path(tmp))
+            pending = self._commit_file(repo, 'benchmark/avant', '1', 'fix: en attente')
+            other = self._git(repo, 'commit-tree', self._git(repo, 'rev-parse', base + '^{tree}'),
+                              '-p', base, '-m', 'docs: branche annexe')
+            # Le parent de la branche privée est la base et sa seule modification est privée.
+            self._git(repo, 'read-tree', base)
+            (repo / 'evaly_personal').mkdir()
+            (repo / 'evaly_personal/rapport').write_text('1')
+            self._git(repo, 'add', 'evaly_personal')
+            private = self._git(repo, 'commit-tree', self._git(repo, 'write-tree'),
+                                '-p', base, '-m', 'feat: privé')
+            self._git(repo, 'add', 'benchmark/avant')
+            def merge(parent=private):
+                return self._git(repo, 'commit-tree', self._git(repo, 'write-tree'),
+                                 '-p', pending, '-p', parent, '-m', 'Fusion')
+            closed = merge()
+            self.assertIsNone(release.decision(repo, closed, base=base, event_base=pending)['version'])
+            (repo / 'benchmark/avant').write_text('résolution publique')
+            self._git(repo, 'add', 'benchmark/avant')
+            for commit in (merge(), merge(other)):
+                self.assertEqual('patch', release.decision(repo, commit, base=base, event_base=pending)['level'])
 
 
 if __name__ == '__main__':

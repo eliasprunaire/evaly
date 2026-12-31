@@ -53,7 +53,7 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/pyright" --ignore-scripts --no-audit --no-fund --save-exact pyright@1.1.414
           "$RUNNER_TEMP/pyright/node_modules/.bin/pyright" --project pyrightconfig.json
-          uvx --from ruff==0.16.3 ruff check --no-cache --select F benchmark benchmark_web
+          uvx --from ruff==0.16.3 ruff check --no-cache --select F benchmark benchmark_web evaly_personal
           node --check benchmark_web/privacy.js
           node --check tests/privacy_browser.test.cjs
 

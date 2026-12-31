@@ -1,0 +1,88 @@
+/* Complément local de la feuille de préparation. */
+.personal { --gap: clamp(18px, 3vw, 36px); font-variant-numeric: tabular-nums; }
+.personal .haut { position: static; }
+.personal main { padding-block: clamp(32px, 5vw, 62px); }
+.personal .intro { padding-bottom: var(--gap); }
+.personal h1 { font-size: clamp(2.05rem, 4.65vw, 4.1rem); max-width: 24ch; line-height: 1.03; font-weight: 850; font-stretch: 125%; }
+.personal h2 { font-size: clamp(1.3rem, 2vw, 1.72rem); }
+.personal p, .personal li, .personal dt { overflow-wrap: anywhere; }
+.personal :is(section, details) { scroll-margin-top: 20px; }
+.personal .conclusion { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 26px; padding-top: 26px; }
+.personal .conclusion .tampon { font-size: clamp(.85rem, 1.45vw, 1rem); transform: rotate(-1.5deg); white-space: normal; }
+.personal .conclusion p { color: var(--encre-2); margin: 0; font-size: 1.06rem; }
+.personal .upstream { color: var(--encre-2); padding-top: 16px; }
+.personal .readings { display: grid; grid-template-columns: minmax(0, 1fr) minmax(310px, 32%); gap: var(--gap); align-items: start; }
+.personal .ledger, .personal .guide, .personal .arm { background: var(--carte); border: 2px solid var(--filet); border-radius: var(--r); }
+.personal .ledger, .personal .guide > div, .personal .arm { padding: clamp(16px, 2vw, 26px); }
+.personal .guide { overflow: hidden; }
+.personal .guide p { margin: 10px 0 0; color: var(--encre-2); }
+.personal .guide .btn { margin-top: 20px; min-height: 52px; width: 100%; }
+.personal .guide .missing { border-bottom: 2px solid var(--filet); background: var(--signal-pale); }
+.personal .guide .missing p { font-size: 1.09rem; font-weight: 520; }
+.personal .results { min-width: 0; }
+.personal .ledger { margin-bottom: 16px; }
+.personal .counts { color: var(--discret); margin-block: 10px 18px; font-size: .94rem; }
+.personal .balances { border-collapse: collapse; width: 100%; table-layout: fixed; }
+.personal .balances caption { text-align: left; font: 520 .74rem var(--mono); color: var(--discret); padding: 0 0 8px; }
+.personal .balances :is(th, td) { padding: 12px 8px; font-weight: 500; text-align: right; overflow-wrap: anywhere; }
+.personal .balances th { white-space: normal; font: 650 .95rem/1.35 var(--sans); text-transform: none; letter-spacing: normal; color: var(--encre-2); }
+.personal .balances tbody th { border-bottom: 0; }
+.personal .balances th:first-child { text-align: left; width: 49%; }
+.personal .balances thead th { font-size: .88rem; font-weight: 700; border-bottom: 2px solid var(--filet); }
+.personal .balances tbody tr + tr { border-top: 1px dashed var(--filet-doux); }
+.personal .balances td { font-size: 1.18rem; font-weight: 700; }
+.personal .ledger .balances tbody tr:first-child, .personal .facts .different { background: var(--creux); }
+.personal .ledger .balances tbody tr:first-child > * { font-weight: 800; }
+.personal .ledger .balances tbody tr:first-child td { font-size: 1.55rem; }
+.personal .facts { margin-top: 20px; }
+.personal .facts :is(th, td), .personal .frequencies :is(th, td) { padding-block: 9px; font-size: .94rem; }
+.personal .frequencies { margin-bottom: 28px; }
+.personal .tiroir ul, .personal .tiroir ol { padding-left: 1.4em; }
+.personal li + li { margin-top: 8px; }
+.personal .tiroir p { margin-bottom: 10px; }
+.personal .tiroir .mot { margin-left: 8px; }
+.personal .tiroir:target { background: var(--signal-pale); }
+.personal dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, max-content); margin: 12px 0 0; }
+.personal dt, .personal dd { border-top: 1px dashed var(--filet-doux); padding-block: 7px; margin: 0; }
+.personal dd { padding-left: 8px; text-align: right; font-weight: 680; overflow-wrap: anywhere; }
+.personal .arms { display: grid; gap: 18px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.personal .arm h4 { font-size: 1.18rem; margin-bottom: 12px; }
+.personal .arm ol strong { color: var(--encre-2); }
+.personal #preuves, .personal #historique { margin-top: clamp(36px, 6vw, 66px); }
+.personal .tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-block: 18px; }
+.personal .tabs a { min-height: 44px; display: inline-flex; align-items: center; padding: 0 15px; border: 1px solid var(--filet-doux); border-radius: 100px; font-weight: 650; text-decoration: none; }
+.personal .tabs a[aria-current] { background: var(--encre); color: var(--papier); border-color: var(--encre); }
+.personal .tabs a:hover { text-decoration: underline; }
+.personal #historique ol { list-style: none; padding-top: 12px; }
+.personal #historique a, .personal footer a, .personal .alert a { min-height: 44px; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0 .3em; }
+.personal #historique [aria-current] { font-weight: 700; }
+.personal .alert { padding: 10px 16px; background: var(--vig-fond); color: var(--vig); border-radius: var(--r-s); }
+.personal .signature { border-top: 1px dashed var(--filet-doux); margin-top: 14px; padding-top: 18px; color: var(--discret); font-size: .9rem; }
+.personal .limits { margin-top: 16px; max-width: 62ch; font-size: .99rem; color: var(--encre-2); }
+.personal .signature code { display: block; overflow-wrap: anywhere; font: .78rem/1.6 var(--mono); margin-top: 4px; }
+.personal footer { background: var(--nuit); color: var(--sur-nuit); padding-block: 18px; }
+.personal footer .cadre { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+@media (max-width: 950px) {
+  .personal .readings { grid-template-columns: minmax(0, 1fr); }
+  .personal .guide { display: grid; grid-template-columns: 1fr 1fr; }
+  .personal .guide .missing { border-bottom: 0; border-right: 2px solid var(--filet); }
+}
+@media (max-width: 680px) {
+  .personal .arms, .personal .guide { grid-template-columns: minmax(0, 1fr); }
+  .personal .guide .missing { border-bottom: 2px solid var(--filet); border-right: 0; }
+  .personal .balances :is(th, td) { font-size: .91rem; padding: 12px 3px; }
+  .personal .balances thead th { font-size: .78rem; }
+  .personal .balances th:first-child { width: 44%; }
+  .personal .balances thead th { letter-spacing: -.025em; }
+  .personal .tabs a { font-size: .86rem; padding: 0 10px; }
+  .personal .tiroir > summary { display: grid; grid-template-columns: minmax(0, 1fr) 32px; gap: 2px 6px; }
+  .personal .tiroir .resume { text-align: left; margin-left: 0; grid-column: 1; }
+  .personal .tiroir .plus { grid-area: 1 / 2 / span 2; }
+  .personal .haut .cadre { gap: 6px; }
+  .personal .haut .puce { font-size: .7rem; }
+}
+@media (max-width: 360px) {
+  .personal .balances { table-layout: auto; }
+  .personal .balances thead th { font-size: .7rem; }
+  .personal .haut .cadre { flex-wrap: wrap; padding-block: 8px; }
+}

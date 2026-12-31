@@ -1,0 +1,33 @@
+/* L’artéfact T3 est autonome. La feuille du site reste extérieure au rapport Web. */
+:root { color-scheme: light dark; }
+body { margin: 0; font: 400 .96rem/1.48 var(--font-sans, system-ui), sans-serif; color: var(--foreground, CanvasText); }
+main { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.top { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: .82rem; color: var(--muted-foreground, CanvasText); }
+.top b { font-size: 1rem; color: var(--foreground, CanvasText); }
+h1 { margin: .55em 0; font-size: clamp(1.17rem, 3.4vw, 1.45rem); line-height: 1.18; letter-spacing: -.025em; }
+p { margin: .68em 0; }
+.decision, .notice { font-weight: 720; font-size: 1.12rem; margin-top: .3em; }
+.loss { color: var(--destructive, CanvasText); font-weight: 680; }
+.upstream { color: var(--muted-foreground, CanvasText); }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 16px 0; }
+caption { text-align: left; color: var(--muted-foreground, CanvasText); padding-bottom: 6px; font-size: .86rem; }
+th, td { padding: 7px 3px; text-align: right; border-bottom: 1px solid var(--border, GrayText); }
+th { font-weight: 550; }
+th:first-child { text-align: left; width: 48%; }
+td { font-weight: 640; }
+tbody tr:first-child { font-weight: 730; background: var(--secondary, ButtonFace); }
+tbody tr:first-child th { font-weight: inherit; }
+summary { display: list-item; cursor: pointer; min-height: 44px; box-sizing: border-box; padding: 11px 3px; font-weight: 620; }
+summary:focus-visible { outline: 2px solid var(--ring, Highlight); outline-offset: -2px; }
+details { border-top: 1px solid var(--border, GrayText); }
+details[open] { padding-bottom: 8px; }
+dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, max-content); margin: 0; gap: 6px 12px; }
+dd { text-align: right; font-weight: 640; margin: 0; }
+ul { padding-left: 1.4em; margin: 4px 0; }
+li + li { margin-top: 5px; }
+code { font: .82rem/1.4 var(--font-mono, monospace); overflow-wrap: anywhere; }
+@media (max-width: 470px) {
+  th, td { font-size: .85rem; }
+  th:first-child { width: 45%; }
+  thead th { font-size: .75rem; }
+}

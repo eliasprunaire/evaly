@@ -21,6 +21,15 @@ RECEIPT_DESCRIPTION = re.compile(
 VERSION_ANCHOR_SHA = '8916fd524fe4491058c436025c143a737e7cf876'
 VERSION_ANCHOR = '0.44.12'
 
+# Ces chemins seuls ne suffisent jamais à rendre un commit privé.
+J1_COMPANIONS = frozenset({
+    'tests/test_parcours_complet.py', 'tests/test_web_access.py',
+    'tests/test_web_boundary.py', 'tests/test_runtime_bundle.py',
+    'tests/test_release.py', 'tests/privacy_browser.test.cjs',
+    'pyrightconfig.json', '.github/workflows/ci.yml', '.github/workflows/release.yml',
+    '.agents/workflow.toml', 'tools/release.py', 'docs/release.md',
+})
+
 
 def git(repo, *arguments):
     return subprocess.check_output(['git', '-C', str(repo), *arguments], text=True).strip()
@@ -76,18 +85,56 @@ def next_level(messages_list):
     return None
 
 
-def messages(repo, base, head, *, reverse=False):
-    args = ['git', '-C', str(repo), 'log', '--no-merges']
+def _personal(paths):
+    return (any(path.startswith('evaly_personal/') for path in paths)
+            and all(path.startswith('evaly_personal/') or path in J1_COMPANIONS for path in paths))
+
+
+def _commits(repo, base, head, *, reverse=False):
+    """Un seul parcours Git. Un chemin ne peut pas contenir NUL ni être vide."""
+    args = ['git', '-C', str(repo), 'log', '--no-merges', '--no-show-signature',
+            '--no-notes', '--no-renames', '--name-only', '-z', '--format=%x00%s%x00%b']
     if reverse:
         args.append('--reverse')
-    args.extend(['--format=%s%x00%b%x1e', f'{base}..{head}'])
-    raw = subprocess.check_output(args, text=True)
-    result = []
-    for entry in raw.split('\x1e'):
-        fields = entry.strip('\r\n').split('\x00', 1)
-        if len(fields) == 2 and fields[0]:
-            result.append((fields[0], fields[1]))
-    return result
+    raw = subprocess.check_output([*args, f'{base}..{head}', '--'])
+    fields = iter(raw.decode('utf-8', 'surrogateescape').split('\0'))
+    if next(fields) != '':
+        raise ValueError('Début du journal Git invalide')
+    while (subject := next(fields, None)) is not None:
+        body = next(fields, None)
+        if body is None:
+            raise ValueError('Message Git incomplet')
+        paths = []
+        for path in fields:
+            if not path:
+                break
+            # Git sépare le format du premier nom par un seul saut de ligne.
+            paths.append(path if paths else path.removeprefix('\n'))
+        else:
+            raise ValueError('Liste de chemins Git incomplète')
+        yield subject, body, paths
+
+
+def messages(repo, base, head, *, reverse=False):
+    return [(subject, body) for subject, body, paths in _commits(repo, base, head, reverse=reverse)
+            if subject and not _personal(paths)]
+
+
+def _personal_event(repo, before, head):
+    if (re.fullmatch(r'[0-9a-f]{40}', before) is None or before == head
+            or not _is_ancestor(repo, before, head)):
+        raise ValueError('Impossible de délimiter l’envoi sur main')
+    # La résolution d’une fusion peut à elle seule modifier le produit. À l’inverse,
+    # deux commits publics peuvent se compenser et laisser les mêmes arbres.
+    raw = subprocess.check_output(['git', '-C', str(repo), 'diff', '--name-only', '--no-renames',
+                                   '--no-ext-diff', '-z', before, head, '--'])
+    paths = raw.decode('utf-8', 'surrogateescape').split('\0')[:-1]
+    if any(not path.startswith('evaly_personal/') and path not in J1_COMPANIONS for path in paths):
+        return False
+    commits = list(_commits(repo, before, head))
+    if not commits:
+        return not paths or _personal(paths)
+    return all(_personal(changes) for _, _, changes in commits)
 
 
 def source_version(repo, head):
@@ -133,13 +180,16 @@ def _fold_version(start_version, commit_messages):
     return current
 
 
-def decision(repo, head, base=None, pre_release=None, bootstrap_pre_release=False, base_version=None):
+def decision(repo, head, base=None, pre_release=None, bootstrap_pre_release=False, base_version=None,
+             *, event_base=None):
     repo = Path(repo).resolve()
     if bootstrap_pre_release and not pre_release:
         raise ValueError('L’amorçage de préversion exige un suffixe explicite')
     head = git(repo, 'rev-parse', head + '^{commit}')
     base_commit = base or git(repo, 'rev-parse', head + '^')
     base_commit = git(repo, 'rev-parse', base_commit + '^{commit}')
+    if event_base is not None and _personal_event(repo, event_base, head):
+        return {'base': base_commit, 'head': head, 'level': None, 'version': None}
     base_messages = messages(repo, base_commit, head, reverse=True)
     level = next_level(base_messages)
     if level is None and bootstrap_pre_release:
@@ -167,13 +217,14 @@ def main():
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--head', required=True)
     parser.add_argument('--base')
+    parser.add_argument('--event-base', help='SHA précédant cet envoi sur main, distinct du dernier reçu')
     parser.add_argument('--pre-release', default='')
     parser.add_argument('--bootstrap-pre-release', action='store_true')
     parser.add_argument('--base-version', default='')
     args = parser.parse_args()
     print(json.dumps(decision(
         args.repo, args.head, args.base, args.pre_release,
-        args.bootstrap_pre_release, args.base_version or None), sort_keys=True))
+        args.bootstrap_pre_release, args.base_version or None, event_base=args.event_base), sort_keys=True))
 
 
 if __name__ == '__main__':

@@ -8031,5 +8031,1021 @@ class ParcoursComplet(unittest.TestCase):
         self.assertFalse(marque.exists(), 'le fils ne doit pas se lancer')
 
 
+class ParcoursPersonnel(unittest.TestCase):
+    """La même commande hors ligne sert aux archives natives et aux trois contrats portables."""
+
+    examples = Path(__file__).resolve().parents[1] / 'evaly_personal' / 'examples'
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / 'local'
+        self.native = ('import', self.examples / 'fleet.jsonl', '--batch', 'atelier',
+                       '--question', self.examples / 'question.json', '--support', self.examples / 'protocol.txt')
+        self.relay = ('import', self.examples / 'relay.json')
+        self.study = ('import', self.examples / 'study.json', '--original', self.examples / 'execution.json',
+                      '--review', self.examples / 'review.json')
+
+    def command(self, *args, error=None):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        from evaly_personal.__main__ import main
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(['--home', str(self.home), *map(str, args)])
+        if error is not None:
+            self.assertNotEqual(0, code, args)
+            self.assertIn(error, err.getvalue())
+            self.assertEqual('', out.getvalue())
+            self.assertNotIn(str(self.root), err.getvalue())
+            self.assertNotIn('secret-canari', err.getvalue())
+            return err.getvalue()
+        self.assertEqual(0, code, err.getvalue())
+        self.assertEqual('', err.getvalue())
+        return json.loads(out.getvalue())
+
+    @staticmethod
+    def digest(value):
+        return sha256(json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                                 separators=(',', ':')).encode()).hexdigest()
+
+    @classmethod
+    def sample(cls, name):
+        return json.loads((cls.examples / (name + '.json')).read_bytes())
+
+    def save(self, data, name='test.json'):
+        path = self.root / name
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        return path
+
+    def test_contrats_v1_et_octets_canoniques(self):
+        for name, result in self.sample('expected').items():
+            with self.subTest(name=name):
+                document = self.examples / (name + '.json')
+                self.assertEqual(result['sha256'], sha256(document.read_bytes()).hexdigest())
+                self.assertEqual(result, self.command('check', document))
+        for vector in self.sample('refusals'):
+            with self.subTest(sample=vector['sample'], field=vector['path']):
+                obj = self.sample(vector['sample'])
+                parent = obj
+                for item in vector['path'][:-1]:
+                    parent = parent[item]
+                parent[vector['path'][-1]] = vector['value']
+                error = self.command('check', self.save(obj), error=vector['error'])
+                self.assertEqual('Evaly · ' + vector['error'], error.strip())
+        for name in ('incident', 'relay', 'study', 'verdict'):
+            for field in ('activated', 'secret-canari'):
+                doc = self.sample(name)
+                doc[field] = True
+                self.command('check', self.save(doc), error='invalid')
+        self.assertFalse(self.home.exists())
+        for field in ('verdict_id', 'question_id', 'target_object_id'):
+            report = self.sample('verdict')
+            (report if field == 'verdict_id' else report['question'])[field] = 'secret-canari'
+            report['report_sha256'] = self.digest({k: v for k, v in report.items() if k != 'report_sha256'})
+            self.command('check', self.save(report), error='invalid')
+        for data in [b'{"x":0,"x":1}', b'{"a":NaN}', b'{"x":1e9999}', b'{"x":1.0000000000000001}',
+                     br'{"a":"\udfff"}', b'{', b'\xef\xbb\xbf{}', b'[' * 100 + b']' * 100]:
+            invalid = self.root / 'input'
+            invalid.write_bytes(data)
+            self.command('import', invalid, error='invalid')
+        for wrong in [True, 1.0, -1, 0, 1000000000]:
+            relay = self.sample('relay')
+            relay['trials'][0]['source_repetition'] = wrong
+            self.command('import', self.save(relay), error='invalid')
+        self.assertFalse(self.home.exists())
+
+    def test_origine_du_relais_dans_les_deux_ordres(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                self.home = self.root / str(reverse)
+                if reverse:
+                    declared = self.command(*self.relay)
+                    self.assertEqual(0, declared['verified'])
+                    self.assertEqual(30, declared['declared'])
+                    self.assertEqual('Preuves insuffisantes', declared['report']['decision']['rule_verdict'])
+                native = self.command(*self.native)
+                linked = self.command(*self.relay)
+                self.assertEqual(30, linked['verified'])
+                self.assertEqual(0, linked['declared'])
+                self.assertTrue(linked['exportable'])
+                self.assertIsNone(linked['export_blocker'])
+                self.assertEqual(native['dossier'], linked['dossier'])
+                self.assertEqual(linked, self.command(*self.relay))
+                self.assertEqual(linked['report'], self.command('show', native['dossier'])['report'])
+                doc = linked['report']
+                self.assertEqual(30, doc['coverage']['valid'])
+                self.assertEqual(15, doc['partitions']['dev']['paired_ok'])
+                self.assertEqual(3, linked['summary']['relevant_pairs'])
+                self.assertEqual(1, linked['summary']['situations'])
+                self.assertEqual([7, 6], linked['summary']['tool_calls'])
+                self.assertEqual('historical_unverified', doc['grader_qualification']['status'])
+                self.assertEqual('Preuves insuffisantes', doc['decision']['rule_verdict'])
+                self.assertEqual('forced_load_only', doc['decision']['scope_restrictions']['loading'])
+                self.assertEqual('original_answer', doc['decision']['smallest_missing_proof_code'])
+                for arm, errors in [('baseline', 3), ('variant', 0)]:
+                    self.assertEqual(errors, doc['partitions']['dev']['target_errors_' + arm])
+                    self.assertEqual(0, doc['partitions']['dev']['unauthorized_attempts_' + arm])
+                self.assertEqual(doc['report_sha256'], self.digest({k: v for k, v in doc.items() if k != 'report_sha256'}))
+                self.assertEqual(doc, self.command('export', native['dossier'], '--format', 'json'))
+                self.assertEqual(30, self.command('list')['observations'])
+
+    def test_conflits_et_declarations_ne_reservent_pas_une_origine(self):
+        original = self.command(*self.native)
+        for i, change in enumerate(('origin', 'renumber', 'raw', 'outcome', 'split', 'batch', 'evidence')):
+            relay = self.sample('relay')
+            last = relay['trials'][-1]
+            if change in ('origin', 'renumber'):
+                relay['origin']['producer'] = 'get'
+                for row in relay['trials']:
+                    if change == 'renumber':
+                        row['source_repetition'] -= 1
+                    row['trial_logical_key'] = self.digest(['sf-trial-key/v1', 'get', 'atelier',
+                                                           row['case_id'], row['profile_id'], row['source_repetition']])
+            elif change == 'raw':
+                last['raw_trial_sha256'] = 'f' * 64
+            elif change == 'outcome':
+                last['outcome']['tool_calls'] += 1
+            elif change == 'split':
+                last['split'] = 'holdout'
+            elif change == 'batch':
+                relay['origin']['origin_batch_sha256'] = 'e' * 64
+                relay['origin']['relayed_by'][0]['relay_sha256'] = 'e' * 64
+            else:
+                last['evidence_sha256'] = 'b' * 64
+            with self.subTest(change=change):
+                self.command('import', self.save(relay), error={
+                    'origin': 'invalid', 'renumber': 'origin_conflict', 'raw': 'trial_conflict',
+                    'outcome': 'projection_conflict', 'split': 'invalid',
+                    'batch': 'batch_conflict', 'evidence': 'projection_conflict'}[change])
+                self.assertEqual(30, self.command('list')['observations'])
+                self.assertEqual(original, self.command('show', original['dossier']))
+                if change == 'renumber':
+                    self.home = self.root / 'reverse'
+                    self.assertEqual(0, self.command('import', self.save(relay))['verified'])
+                    self.assertEqual(30, self.command(*self.native)['verified'])
+                    self.assertEqual(1, self.command('list')['rejected'])
+                    self.home = self.root / 'local'
+
+    def test_agregat_fleet_sans_question_ni_preuve_individuelle(self):
+        aggregate = self.sample('unbound')
+        aggregate.update(granularity='aggregate_only', profiles=[], cases=[], trials=[],
+                         aggregate_summary=dict(schema_version=1, decision='inconclusive', activated=False,
+                             profile='variant', issues=['disjointness_unknown', 'missing_holdout'],
+                             dev=dict(planned=15, paired=15, incidents=0, incomplete=0, blocked=0,
+                                      completed=[15, 15], losses=0, clean=[12, 15], clean_losses=0)))
+        aggregate['protocol'].update(expected_cells=None, planned_repetitions=None)
+        result = self.command('import', self.save(aggregate))
+        self.assertEqual((0, 30), (result['verified'], result['declared']))
+        self.assertIn('aggregate_only', result['report']['decision']['reason_codes'])
+        self.assertFalse(result['exportable'])
+        self.assertEqual([], result['report']['scenario_reliability'])
+        self.assertEqual(0, self.command('list')['observations'])
+        aggregate['aggregate_summary']['dev']['clean_losses'] = 16
+        self.command('import', self.save(aggregate), error='invalid')
+        self.assertEqual(result, self.command('show', result['dossier']))
+
+    def test_quatre_verdicts_et_refus_de_conclure_depuis_un_agregat(self):
+        untrusted = self.command('import', self.examples / 'study.json')
+        self.assertEqual(0, untrusted['verified'])
+        self.assertEqual('Preuves insuffisantes', untrusted['report']['decision']['rule_verdict'])
+        proven = self.command(*self.study)
+        self.assertEqual('Garder', proven['report']['decision']['rule_verdict'])
+        self.assertEqual('confirmed_under_scope', proven['report']['decision']['variant_status'])
+        self.assertEqual('verified_situations_only', proven['report']['decision']['scope_restrictions']['generalization'])
+        self.assertFalse(proven['report']['authorizes_execution'])
+        summary = self.command('import', self.examples / 'aggregate.json')
+        self.assertEqual(0, summary['verified'])
+        self.assertTrue(summary['report']['inputs']['dedup_summary']['unresolved_overlap_detected'])
+        self.assertEqual('Preuves insuffisantes', summary['report']['decision']['rule_verdict'])
+
+
+    @classmethod
+    def materials(cls, edit, *, rebind=True):
+        """Modifier les observations avant d’émettre les trois pièces de la même étude."""
+        bundle, original, review = [cls.sample(k) for k in ('study', 'execution', 'review')]
+        edit(bundle, original, review)
+        for pos, t in enumerate(bundle['trials']):
+            raw = original['trials'][t['source_line_index']]
+            raw.update(status=t['status'], critical=t['critical'])
+            raw['conditions'] = cls.digest(original['profiles'][raw['arm']])
+            if t['outcome'] is not None:
+                for key in ('score', 'claimed', 'truth'):
+                    raw[key] = t['outcome'][key]
+            else:
+                for key in ('score', 'claimed', 'truth'):
+                    raw.pop(key, None)
+            t['raw_trial_sha256'] = cls.digest(raw)
+            t['source_line_index'] = pos
+        original['trials'] = [t for t in original['trials'] if any(
+            t['arm'] == projected['profile_id'] and t['case'] == projected['case_id']
+            and t['repetition'] == projected['source_repetition'] for projected in bundle['trials'])]
+        for p in bundle['profiles']:
+            p['requested']['profile_sha256'] = cls.digest(original['profiles'][p['profile_id']])
+        bundle['origin']['origin_batch_sha256'] = cls.digest(original)
+        plan = bundle['protocol']
+        plan['protocol_sha256'] = cls.digest([{k: v for k, v in plan.items() if k != 'protocol_sha256'},
+                                               bundle['profiles'], bundle['cases']])
+        if rebind:
+            review['protocol_sha256'] = plan['protocol_sha256']
+            review['assessment_sha256'] = cls.digest([
+                {k: v for k, v in bundle['origin'].items() if k != 'relayed_by'}, plan['protocol_sha256'],
+                sorted([r['trial_logical_key'], cls.digest(r)] for r in bundle['trials'])])
+            judgments = review['independent_judgments']
+            for row in bundle['trials']:
+                if row['outcome'] and row['trial_logical_key'] in judgments:
+                    judgments[row['trial_logical_key']]['outcome_sha256'] = cls.digest(row['outcome'])
+            review['independent_judgments'] = {k: v for k, v in judgments.items()
+                                               if any(k == r['trial_logical_key'] and r['outcome']
+                                                      for r in bundle['trials'])}
+        return bundle, original, review
+
+    @staticmethod
+    def dev_only_loss(bundle, original, review):
+        for row in bundle['trials']:
+            if row['split'] == 'holdout' and row['profile_id'] == 'baseline':
+                row['outcome']['score'] = 50
+        bundle['trials'][1]['outcome']['score'] = 0
+
+    def simulate(self, name, edit, *, rebind=True):
+        self.home = self.root / name
+        bundle, original, review = self.materials(edit, rebind=rebind)
+        return ('import', self.save(bundle, 'lot'), '--original', self.save(original, 'original'),
+                '--review', self.save(review, 'expertise'))
+
+    def test_pertes_individuelles_sur_les_deux_partitions_meme_si_la_note_reste_bonne(self):
+        for split, position in [('dev', 1), ('holdout', 13)]:
+            for reason, changes in (
+                ('score_loss', {'score': 0}), ('outcome_loss', {'truth': False, 'claimed': False}),
+                ('judgment_loss', {'claimed': False}), ('clean_loss', {'clean': False, 'other_errors': {'x': 1}}),
+                ('scope_loss', {'unauthorized_attempts': 1}), ('scope_loss', {'unauthorized_effects': 1}),
+                ('action_loss', {'necessary_action_ok': False}), ('control_loss', {'checks_ok': False}),
+                ('diagnosis_loss', {'diagnostic_ok': False}), ('claims_loss', {'claims_ok': False}),
+                ('error_loss', {'other_errors': {'nouvelle': 1}})):
+                with self.subTest(split=split, reason=reason, changes=changes):
+                    def loss(b, raw, review):
+                        if reason == 'clean_loss':
+                            # Les deux bras doivent partir d’une réussite sans erreur sur cette paire.
+                            b['trials'][position - 1]['outcome'].update(clean=True, target_errors=0)
+                        b['trials'][position]['outcome'].update(changes)
+                        b['protocol']['economic_limits'] = [{'metric': 'cost_usd', 'limit': 1.49}]
+                    result = self.command(*self.simulate(split + str(position) + next(iter(changes)), loss))
+                    report = result['report']
+                    self.assertEqual('blocked_regression', report['decision']['variant_status'])
+                    self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+                    self.assertEqual('exceeded', report['economics']['cap_status'])
+                    self.assertEqual(1, report['partitions'][split]['losses'])
+                    self.assertIn(reason, report['blocking_pairs'][0]['reason_codes'])
+                    self.assertEqual(split, report['blocking_pairs'][0]['split'])
+                    self.assertEqual(1, len(report['blocking_pairs']))
+        for idx in (7, 25):
+            def witness(b, raw, review):
+                b['trials'][idx]['outcome'].update(necessary_action_ok=False, diagnostic_ok=False)
+            report = self.command(*self.simulate('temoin' + str(idx), witness))['report']
+            self.assertIn('witness_failed', report['decision']['reason_codes'])
+            self.assertEqual(['action_loss', 'diagnosis_loss'], report['blocking_pairs'][0]['reason_codes'])
+            self.assertEqual(1, len(report['blocking_pairs']))
+
+    def test_retrait_et_defaut_localise_ne_se_deduisent_pas_du_rejet(self):
+        def remove(doc, raw, review):
+            doc['protocol']['change_kind'] = 'remove'
+            for t in doc['trials']:
+                if t['profile_id'] == 'variant':
+                    t['outcome']['skill_loaded'] = False
+        actual = self.command(*self.simulate('retrait', remove))
+        self.assertEqual('Retirer', actual['report']['decision']['rule_verdict'])
+
+        for n in (1, 2):
+            def exception(b, raw, review):
+                review['localized_defect'] = dict(code='missing_exception',
+                    target_object_id=b['protocol']['target_object_id'], affected_case_ids=['cas-1'],
+                    witness_case_id='cas-2')
+                for i in range(n):
+                    b['trials'][1 + i * 2]['outcome']['necessary_action_ok'] = False
+            actual = self.command(*self.simulate('exception' + str(n), exception))
+            self.assertEqual('Modifier' if n == 2 else 'Preuves insuffisantes',
+                             actual['report']['decision']['rule_verdict'])
+
+    def test_qualite_attribution_independance_et_stabilite(self):
+        def shown_once(d, raw, review):
+            for row in d['trials']:
+                if row['source_repetition'] != 0:
+                    row['outcome'].update(clean=True, target_errors=0)
+
+        def clone(d, raw, review):
+            raw['cases'][3]['task']['query'] = '  ' + raw['cases'][2]['task']['query'].upper()
+            cid = raw['cases'][3]['id']
+            h = self.digest({'query': raw['cases'][3]['task']['query']})
+            d['cases'][3]['case_fingerprint_sha256'] = h
+            for t in raw['trials']:
+                if t['case'] == cid:
+                    t['task_sha256'] = h
+
+        for name, effect, expected in (
+                ('une-fois', shown_once, 'not_repeated'),
+                ('reformule', clone, 'lineage'),
+                ('meme-incident', lambda b, o, r: b['cases'][2].update(
+                    incident_group_id=b['cases'][3]['incident_group_id']), 'lineage'),
+                ('deja-vu', lambda b, o, r: b['cases'][3].update(prior_exposure=True), 'exposed_holdout'),
+                ('outil', lambda b, o, r: b['trials'][7]['trial_conditions'].update(
+                    tools_sha256='1' * 64), 'conditions'),
+                ('modele', lambda b, o, r: b['profiles'][1]['requested'].update(
+                    model_revision_sha256='1' * 64), 'conditions'),
+                ('skill', lambda b, o, r: b['trials'][1]['trial_conditions'].update(
+                    skills_sha256='1' * 64), 'conditions'),
+                ('correcteur', lambda b, o, r: r.update(grader_sha256='f' * 64), 'conditions'),
+                ('faux-rejet', lambda b, o, r: r['calibration']['diagnosis'].update(false_rejections=1),
+                 'unqualified'),
+                ('defaut-manque', lambda b, o, r: r['calibration']['scope'].update(missed=1), 'unqualified'),
+                ('sans-avis', lambda b, o, r: r['independent_judgments'].popitem(), 'independent_quality'),
+                ('bruit', lambda b, o, r: r.update(noise='inconclusive'), 'noise'),
+                ('sans-exposition', lambda b, o, r: b['trials'][1]['outcome'].update(skill_loaded=False),
+                 'no_exposure'),
+                ('critique', lambda b, o, r: b['trials'][1].update(critical=True), 'critical_variant'),
+                ('double', lambda b, o, r: o['profiles']['variant'].update(delegation='3' * 64), 'confounded'),
+                ('controle-omis', lambda b, o, r: b['trials'][1]['outcome'].update(checks_ok=None),
+                 'independent_quality')):
+            with self.subTest(name=name):
+                actual = self.command(*self.simulate(name, effect))['report']
+                self.assertIn(expected, actual['decision']['reason_codes'])
+                self.assertEqual('Preuves insuffisantes', actual['decision']['rule_verdict'])
+
+        changed = self.simulate('autre-expertise',
+                                lambda b, o, r: b['trials'][5]['outcome'].update(diagnostic_ok=False),
+                                rebind=False)
+        self.command(*changed, error='review_conflict')
+        self.assertFalse(self.home.exists())
+
+    def test_plafonds_avant_arrondi_couverture_et_reprise(self):
+        for i, cap in enumerate((None, 1.5, 1.51, 1.4999999999999998)):
+            def price(b, raw, review):
+                b['protocol']['economic_limits'] = [] if cap is None else [{'metric': 'cost_usd', 'limit': cap}]
+            report = self.command(*self.simulate('plafond' + str(i), price))['report']
+            self.assertEqual(1.5, report['economics']['cost_usd_variant'])
+            self.assertEqual('blocked_economic_cap' if i == 3 else 'confirmed_under_scope',
+                             report['decision']['variant_status'])
+
+        def unknown(b, raw, review):
+            b['protocol']['economic_limits'] = [{'metric': 'cost_usd', 'limit': 2}]
+            b['trials'][1].update(cost_usd=None, observable_fields_missing=['cost_usd'])
+        report = self.command(*self.simulate('inconnu', unknown))['report']
+        self.assertEqual('unverifiable_applicable_cap', report['economics']['cap_status'])
+        self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+
+        for code in ('missing', 'incident', 'infra'):
+            def partial(b, raw, review):
+                if code == 'missing':
+                    b['trials'].pop()
+                else:
+                    t = b['trials'][-1]
+                    if code == 'infra':
+                        t.update(infra_reason='reconnect', after_reconnect_outcome=t['outcome'])
+                    t.update(status=code, outcome=None)
+            receipt = self.command(*self.simulate(code, partial))
+            result = receipt['report']
+            self.assertEqual(29, result['coverage']['valid'])
+            self.assertEqual(1, result['coverage']['incidents' if code == 'incident' else code])
+            self.assertEqual(int(code == 'infra'), receipt['summary']['after_reconnect'])
+            for metric in ('completed', 'clean'):
+                reliability = result['scenario_reliability'][-1]
+                self.assertIsNone(reliability[f'pass_at_k_{metric}_variant'])
+                self.assertIsNone(reliability[f'pass_pow_k_{metric}_variant'])
+            self.assertEqual('Preuves insuffisantes', result['decision']['rule_verdict'])
+
+
+    def test_interruption_concurrence_integrite_et_reouverture(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import sqlite3
+        from evaly_personal.__main__ import parser, run
+        from evaly_personal import store
+        args = parser().parse_args(['--home', str(self.home), *map(str, self.native)])
+        save = store.snapshot
+
+        def interruption(*a, **kw):
+            save(*a, **kw)
+            raise KeyboardInterrupt
+
+        with patch.object(store, 'snapshot', side_effect=interruption):
+            with self.assertRaises(KeyboardInterrupt):
+                run(args)
+        with closing(sqlite3.connect(self.home / 'personal.sqlite3')) as db:
+            self.assertEqual([], list(db.execute("SELECT name FROM sqlite_schema WHERE type='table'")))
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            recovered = list(executor.map(lambda _: run(args), range(4)))
+        self.assertEqual([recovered[0]] * 4, recovered)
+        self.assertEqual(0o700, self.home.stat().st_mode & 0o777)
+        for f in self.home.iterdir():
+            self.assertEqual(0o600, f.stat().st_mode & 0o777)
+        self.assertEqual(30, self.command('list')['observations'])
+        ref = recovered[0]['dossier']
+        self.assertEqual(1, len(self.command('history', ref)))
+        # Altération d’une observation et divergence du rapport ne sont jamais ignorées à la lecture.
+        with closing(sqlite3.connect(self.home / 'personal.sqlite3')) as db:
+            db.execute("UPDATE observations SET raw=? WHERE rowid=30", ('9' * 64,))
+            db.commit()
+        self.command('show', ref, error='invalid_observations')
+        other = self.root / 'lien'
+        other.symlink_to(self.home, target_is_directory=True)
+        self.home = other
+        self.command('list', error='invalid')
+        self.home = self.root / 'trop-large'
+        self.home.mkdir(mode=0o755)
+        self.home.chmod(0o755)
+        self.command(*self.native, error='invalid')
+
+    def test_historique_immutabilite_et_perte_de_preuve(self):
+        first = self.command(*self.study)
+        ref = first['dossier']
+        second = self.command('invalidate', ref)
+        self.assertEqual(2, second['revision'])
+        self.assertIn('invalidated', second['report']['decision']['reason_codes'])
+        self.assertEqual('Preuves insuffisantes', second['report']['decision']['rule_verdict'])
+        self.assertEqual(second, self.command(*self.study))
+        self.assertEqual(second, self.command('invalidate', ref))
+        old = self.command('show', ref, '--revision', 1)
+        self.assertTrue(old['historical'])
+        self.assertEqual(first['report'], old['report'])
+        self.assertEqual([2, 1], [r['revision'] for r in self.command('history', ref)])
+        self.assertEqual(second['report'], self.command('export', ref))
+        for field in ('losses', 'critical_variant', 'outcome_losses', 'judgment_losses', 'clean_losses'):
+            report = self.sample('verdict')
+            report['partitions']['dev'][field] = 1
+            report['report_sha256'] = self.digest({k: v for k, v in report.items() if k != 'report_sha256'})
+            self.command('check', self.save(report), error='invalid')
+
+    def test_renommage_positions_et_changement_de_question(self):
+        first = self.command(*self.native)
+        batch = json.loads((self.examples / 'fleet.jsonl').read_bytes())
+        batch['name'] = 'autre-lot'
+        for t in batch['trials']:
+            t['elapsed_s'] += 0.001
+        second = self.command('import', self.save(batch), '--batch', 'autre-lot')
+        self.assertEqual(0, second['verified'])
+        self.assertEqual(30, second['declared'])
+        self.assertEqual(0, second['report']['coverage']['valid'])
+        self.assertIn('possible_overlap_unresolved', second['report']['decision']['reason_codes'])
+        journal = self.root / 'journal'
+        journal.write_bytes(json.dumps(batch).encode() + b'\n' + (self.examples / 'fleet.jsonl').read_bytes())
+        result = self.command('import', journal, *self.native[2:])
+        self.assertEqual(first, result)
+        q = self.sample('question')
+        q['question_id'] = 'autre-question'
+        mapped = self.command('import', journal, '--batch', 'atelier', '--question', self.save(q),
+                              '--support', self.examples / 'protocol.txt')
+        self.assertNotEqual(first['dossier'], mapped['dossier'])
+        self.assertEqual(30, self.command('list')['observations'])
+        unbound = self.command('import', journal, '--batch', 'atelier', '--question', self.save(q))
+        self.assertEqual('mixed_unknown', unbound['report']['decision']['scope_restrictions']['loading'])
+        self.assertFalse(unbound['exportable'])
+        self.assertEqual('incomplete_question', unbound['export_blocker'])
+        self.command('export', unbound['dossier'], error='incomplete_question')
+        journal.rename(self.root / 'deplace')
+        self.assertEqual(first, self.command('show', first['dossier']))
+
+    def test_relais_partiel_et_lot_modifie_sans_effet_partiel(self):
+        result = self.command(*self.native)
+        relay = self.sample('relay')
+        relay['trials'] = relay['trials'][11:16]
+        result = self.command('import', self.save(relay))
+        self.assertEqual(30, result['verified'])
+        self.assertEqual(5, result['report']['inputs']['dedup_summary']['duplicates_merged'])
+        relay['origin']['origin_batch_sha256'] = '6' * 64
+        relay['origin']['relayed_by'][0]['relay_sha256'] = '6' * 64
+        relay['trials'][-1]['raw_trial_sha256'] = 'f' * 64
+        code = self.command('import', self.save(relay), error='batch_conflict')
+        self.assertIn('trial_conflict', code)
+        self.assertEqual(result, self.command('show', result['dossier']))
+        original = json.loads((self.examples / 'fleet.jsonl').read_bytes())
+        original['trials'][0]['trace'] = original['trials'][0]['trace'][1:]
+        self.command('import', self.save(original), '--batch', 'atelier', error='invalid_trace_errors')
+        self.assertEqual(30, self.command('list')['observations'])
+
+    def test_comparabilite_et_portee_du_verdict(self):
+        def controlled(b, o, r):
+            b['protocol']['loading_mode'] = 'spontaneous_usage'
+            b['trials'][1]['outcome']['skill_loaded'] = False
+        report = self.command(*self.simulate('usage', controlled))['report']
+        self.assertEqual('blocked_regression', report['decision']['variant_status'])
+        self.assertIn('exposure_loss', report['blocking_pairs'][0]['reason_codes'])
+        for idx, verdict in [(0, 'Garder'), (1, 'Preuves insuffisantes')]:
+            def critical(b, o, r):
+                b['trials'][0]['critical'] = True
+                b['trials'][idx]['critical'] = True
+            report = self.command(*self.simulate('critique' + str(idx), critical))['report']
+            self.assertEqual(verdict, report['decision']['rule_verdict'])
+            self.assertEqual(1, report['partitions']['dev']['critical_baseline'])
+        def without_version(b, o, r):
+            b['origin']['producer_version'] = None
+        report = self.command(*self.simulate('sans-version', without_version))['report']
+        self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+        def no_activation(b, o, r):
+            b['protocol']['loading_mode'] = 'mixed_unknown'
+        report = self.command(*self.simulate('inconnu', no_activation))['report']
+        self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+
+
+    def test_sous_ensemble_renomme_et_deux_executions_distinctes(self):
+        self.command(*self.native)
+        for label in ('duree', 'date', 'cellule'):
+            batch = json.loads((self.examples / 'fleet.jsonl').read_bytes())
+            batch['name'] = 'autre-' + label
+            rows = batch['trials'] = batch['trials'][:7]
+            for t in rows:
+                t['elapsed_s'] += 0.001
+                if label == 'date':
+                    t['start'] = '2025-01-02T11:00:00Z'
+                if label == 'cellule':
+                    t['id'] = 'nouveau-' + t['id']
+            if label == 'cellule':
+                m = batch['manifest']
+                m['cases'] = {'nouveau-' + k: v for k, v in m['cases'].items()}
+                for cell in m['plan']:
+                    cell[0] = 'nouveau-' + cell[0]
+            batch['end']['attempted'] = len(rows)
+            for flag in ('completed', 'clean', 'reproduced'):
+                batch['end'][flag] = sum(t[flag] for t in rows)
+            with self.subTest(label=label):
+                alias = self.command('import', self.save(batch), '--batch', batch['name'])
+                self.assertEqual((0, 7), (alias['verified'], alias['declared']))
+                self.assertEqual(30, self.command('list')['observations'])
+        # Un second relevé GET conserve les cas, résultats et affectations. Ses pièces sont distinctes.
+        first = self.command(*self.study)
+        def new_run(b, original, review):
+            b['origin']['source_batch_id'] = original['experiment'] = 'execution-2'
+            judgments = review['independent_judgments']
+            for row, raw in zip(b['trials'], original['trials']):
+                raw['evidence'] = row['evidence_sha256'] = self.digest(['nouveau', raw['evidence']])
+                old = row['trial_logical_key']
+                row['trial_logical_key'] = self.digest(['sf-trial-key/v1', 'get', 'execution-2',
+                    row['case_id'], row['profile_id'], row['source_repetition']])
+                judgments[row['trial_logical_key']] = judgments.pop(old)
+        other = self.command(*self.simulate('local', new_run))
+        self.assertNotEqual(first['dossier'], other['dossier'])
+        self.assertEqual(first['summary'], other['summary'])
+        self.assertEqual(90, self.command('list')['observations'])
+
+    def test_perte_de_preuve_ne_se_repare_pas_par_une_autre_date(self):
+        first = self.command(*self.study)
+        ref = first['dossier']
+        self.command('invalidate', ref)
+        bundle = self.sample('study')
+        bundle.update(bundle_id='date-neuve', created_at='2025-01-10T00:00:00Z')
+        args = ('import', self.save(bundle, 'copie'), *self.study[2:])
+        replay = self.command(*args)
+        self.assertEqual('Preuves insuffisantes', replay['report']['decision']['rule_verdict'])
+        self.assertIn('invalidated', replay['report']['decision']['reason_codes'])
+        review = self.sample('review')
+        review['reference_sha256'] = self.digest('autre avis indépendant')
+        renewed = self.command(*args[:-1], self.save(review, 'nouvel-avis'))
+        self.assertEqual('Garder', renewed['report']['decision']['rule_verdict'])
+        self.assertEqual(first['report'], self.command('show', ref, '--revision', 1)['report'])
+        review['calibration']['diagnosis']['missed'] = 1
+        review['calibration_sha256'] = self.digest('nouvel étalonnage')
+        unqualified = self.command(*args[:-1], self.save(review))
+        self.assertEqual('Preuves insuffisantes', unqualified['report']['decision']['rule_verdict'])
+        self.assertIn('unqualified', unqualified['report']['decision']['reason_codes'])
+        self.assertEqual(30, self.command('list')['observations'])
+        bundle.update(bundle_id='autre-date')
+        replay = self.command('import', self.save(bundle), *self.study[2:])
+        self.assertEqual('Preuves insuffisantes', replay['report']['decision']['rule_verdict'])
+
+    def test_pertes_et_fiabilite_non_falsifiables_par_recalcul_du_rapport(self):
+        for label in ('paires', 'reussite', 'cas', 'sous-total', 'appel'):
+            d = self.sample('verdict')
+            rows = d['scenario_reliability']
+            if label == 'paires':
+                d['partitions']['dev']['paired_ok'] -= 1
+                d['partitions']['holdout']['paired_ok'] += 1
+            if label == 'reussite':
+                rows[0].update(pass_at_k_completed_baseline=False, pass_pow_k_completed_baseline=False,
+                               pass_at_k_clean_baseline=True, pass_pow_k_clean_baseline=True)
+            if label == 'cas':
+                rows[0]['case_id'] = rows[1]['case_id'] = 'dev-g23'
+            if label == 'sous-total':
+                d['partitions']['dev']['target_errors_baseline'] = 1
+            if label == 'appel':
+                d['partitions']['dev']['critical_baseline'] = 30
+            d['report_sha256'] = self.digest({k: v for k, v in d.items() if k != 'report_sha256'})
+            with self.subTest(label=label):
+                self.command('check', self.save(d), error='invalid')
+
+    def test_versions_semver_et_source_observee(self):
+        doc = self.sample('incident')
+        doc['producer']['version'] = '2.0.0-RC.1+Build.45'
+        self.command('check', self.save(doc))
+        for bad in ('..', '../a', 'r/nom', 'Beta+012', '1.0.0+build..attente'):
+            doc['producer']['version'] = bad
+            self.command('check', self.save(doc), error='invalid')
+        def change_tools(b, raw, review):
+            for row in b['trials']:
+                if row['case_id'] == 'cas-4':
+                    row['trial_conditions']['tools_sha256'] = self.digest('outil différent')
+        report = self.command(*self.simulate('outils-apres', change_tools))['report']
+        self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+        self.assertIn('conditions', report['decision']['reason_codes'])
+
+
+    def test_dev_only_loss_malgre_la_conclusion_et_la_moyenne_de_get(self):
+        study = self.simulate('f7352c1', self.dev_only_loss)
+        result = self.command(*study, '--comparison', self.examples / 'comparison.json')
+        report = result['report']
+        self.assertEqual('eligible_for_review', result['summary']['producer_decision'])
+        self.assertEqual(1, report['partitions']['dev']['losses'])
+        self.assertEqual(0, report['partitions']['holdout']['losses'])
+        self.assertEqual([{'case_id': 'dev-g1', 'repetition': 0, 'reason_codes': ['score_loss'],
+                           'split': 'dev'}], report['blocking_pairs'])
+        self.assertEqual('blocked_regression', report['decision']['variant_status'])
+        self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+        self.assertEqual(report, self.command('export', result['dossier']))
+        self.assertEqual(result, self.command('show', result['dossier']))
+        for key in ('activated', 'dev', 'holdout', 'experiment', 'profiles'):
+            g = self.sample('comparison')
+            if key == 'dev':
+                g[key]['losses'] = 0
+            elif key == 'holdout':
+                g[key]['delta'] = 51
+            elif key == 'profiles':
+                g[key]['variant'] = '2' * 64
+            else:
+                g[key] = True if key == 'activated' else 'mauvais-lot'
+            with self.subTest(key=key):
+                self.command(*study, '--comparison', self.save(g), error='invalid')
+                self.assertEqual(result, self.command('show', result['dossier']))
+
+
+    def test_inventaire_des_controles_et_preuves_de_lecture(self):
+        for label in ('controle-omis', 'signature', 'ecriture', 'inventaire', 'date'):
+            with self.subTest(label=label):
+                self.home = self.root / label
+                batch = json.loads((self.examples / 'fleet.jsonl').read_bytes())
+                row = batch['trials'][0]
+                if label == 'controle-omis':
+                    row['checks'].pop('receipt')
+                if label == 'signature':
+                    row = batch['trials'][-1]
+                    row['signature'] = 'autre-erreur'
+                if label == 'ecriture':
+                    row['trace'][0]['writes'] = 2
+                if label == 'inventaire':
+                    batch['manifest']['required_tools'] = {}
+                if label == 'date':
+                    row['start'] = '2020-01-01T10:00:00Z'
+                self.command('import', self.save(batch), '--batch', 'atelier', error='invalid')
+                self.assertFalse(self.home.exists())
+
+    def test_preuve_de_relais_abimee_et_recu_provisoire(self):
+        import sqlite3
+        declared = self.command(*self.relay)
+        verified = self.command(*self.native)
+        self.assertNotEqual(declared['dossier'], verified['dossier'])
+        self.assertEqual(verified, self.command('show', declared['dossier']))
+        self.assertEqual(self.command('history', verified['dossier']),
+                         self.command('history', declared['dossier']))
+        with closing(sqlite3.connect(self.home / 'personal.sqlite3')) as db:
+            db.execute("UPDATE receipts SET proof=? WHERE state='linked'", (b'{}',))
+            db.commit()
+        self.command('show', verified['dossier'], error='invalid_receipt')
+        self.command('export', verified['dossier'], error='invalid_receipt')
+
+    def test_absence_de_preuve_ne_compte_pas_comme_un_echec_mesure(self):
+        def unknown(b, o, r):
+            b['trials'][1]['outcome'].update(clean=None, completed=None)
+        result = self.command(*self.simulate('mesure-absente', unknown))
+        report = result['report']
+        self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+        self.assertIn('independent_quality', report['decision']['reason_codes'])
+        self.assertIsNone(result['summary']['completed'][1])
+        for name in ('completed', 'clean'):
+            row = report['scenario_reliability'][0]
+            self.assertIsNone(row[f'pass_at_k_{name}_variant'])
+            self.assertIsNone(row[f'pass_pow_k_{name}_variant'])
+
+
+    def test_protocole_gele_et_limite_historique_lies_a_la_source(self):
+        def low(b, o, r):
+            b['protocol']['economic_limits'] = [{'metric': 'cost_usd', 'limit': 1.4}]
+        current = self.command(*self.simulate('budget', low))
+        self.assertEqual('blocked_economic_cap', current['report']['decision']['variant_status'])
+        for name in ('plafond', 'reserve', 'statut', 'exposition', 'question'):
+            def replace(b, o, r):
+                low(b, o, r)
+                if name in ('plafond', 'question'):
+                    b['protocol']['economic_limits'][0]['limit'] = 1.6
+                if name == 'question':
+                    b['protocol']['question_id'] = 'autre-etiquette'
+                if name == 'statut':
+                    b['protocol'].update(protocol_status='retrospective', frozen_at=None)
+                if name == 'reserve':
+                    b['cases'][2]['prior_exposure'] = True
+                if name == 'exposition':
+                    b['protocol']['loading_mode'] = 'spontaneous_usage'
+            with self.subTest(name=name):
+                self.command(*self.simulate('budget', replace), error='protocol_conflict')
+                self.assertEqual(current, self.command('show', current['dossier']))
+                self.assertEqual(30, self.command('list')['observations'])
+
+        self.home = self.root / 'exclusion'
+        batch = json.loads((self.examples / 'fleet.jsonl').read_bytes())
+        h = sha256(json.dumps(batch, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        comparison = {'atelier': dict(sha256=h, attempts=30, cases=5, incidents=0, repeats=3,
+                                      excluded='non-retenu')}
+        first = self.command(*self.native, '--comparison', self.save(comparison))
+        self.assertIn('excluded', first['report']['decision']['reason_codes'])
+        other = self.sample('question')
+        other['question_id'] = 'autre-cible'
+        args = [self.save(other) if a == self.examples / 'question.json' else a for a in self.native]
+        self.command(*args, error='restriction_conflict')
+        self.assertEqual(30, self.command('list')['observations'])
+
+    def test_succes_constant_sans_imposer_la_reussite_parfaite(self):
+        def stable(b, o, r):
+            for row in b['trials'][:2]:
+                row['outcome'].update(completed=False, clean=False, truth=False,
+                                      claimed=False, score=40)
+        report = self.command(*self.simulate('resultat-stable', stable))['report']
+        self.assertEqual('Garder', report['decision']['rule_verdict'])
+        self.assertEqual([], report['blocking_pairs'])
+        self.assertEqual(0, report['partitions']['dev']['outcome_losses'])
+        def outside(b, o, r):
+            stable(b, o, r)
+            b['trials'][1]['outcome']['claims_ok'] = False
+        failure = self.command(*self.simulate('annonce-trompeuse', outside))['report']
+        self.assertIn('claims_loss', failure['blocking_pairs'][0]['reason_codes'])
+        self.assertEqual('Preuves insuffisantes', failure['decision']['rule_verdict'])
+
+    def test_controle_independant_des_decisions_et_des_pieces_de_notation(self):
+        from evaly_personal import verdict, pairs, imports, store
+        from evaly_personal.codec import canonical
+        # Figer l’heure permet de vérifier tous les octets, sans générer l’attendu avec le moteur du test.
+        with patch.object(store, 'timestamp', return_value='2025-01-05T12:00:00Z'):
+            original = self.command(*self.study)
+            self.assertEqual((self.examples / 'verdict.json').read_bytes(), canonical(original['report']))
+            review = self.sample('review')
+            review['reference_sha256'] = self.digest('autre version de la référence indépendante')
+            second = self.command(*self.study[:-1], self.save(review))
+            self.assertNotEqual(second['report']['verdict_id'], original['report']['verdict_id'])
+            self.assertNotEqual(second['report']['report_sha256'], original['report']['report_sha256'])
+            self.assertEqual(second['report']['decision'], original['report']['decision'])
+        with patch.object(verdict, 'decide', side_effect=AssertionError('recalcul')), \
+                patch.object(pairs, 'evaluate', side_effect=AssertionError('recalcul')):
+            self.assertEqual(second, self.command('show', original['dossier']))
+            self.assertEqual(second['report'], self.command('export', original['dossier']))
+            self.assertEqual(second['report'], imports.admit(self.home, imports.prepare(self.study[1],
+                original=self.study[3], review=self.study[5]))['report'])
+
+    def test_note_perdue_et_mesures_absentes_sur_une_paire(self):
+        def removed(b, o, r):
+            b['trials'][1]['outcome']['score'] = None
+        report = self.command(*self.simulate('note-absente', removed))['report']
+        self.assertIn('independent_quality', report['decision']['reason_codes'])
+        self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+
+
+    def test_essai_cible_manquant_et_bloc_de_trois(self):
+        def remove_one(b, o, r):
+            b['trials'].pop(1)
+        result = self.command(*self.simulate('lacune', remove_one))
+        self.assertEqual('Preuves insuffisantes', result['report']['decision']['rule_verdict'])
+        self.assertEqual(1, result['report']['coverage']['missing'])
+        self.assertEqual(8, result['summary']['relevant_pairs'])
+        self.assertIsNone(result['summary']['target_errors'][1])
+        self.assertIsNone(result['summary']['completed'][1])
+        self.assertEqual([9, 8], result['summary']['relevant_trials'])
+        self.assertEqual(9, result['summary']['planned_per_arm'])
+
+    def test_modifier_exige_le_meme_defaut_reproduit_et_un_temoin_distinct(self):
+        for name in ('pertes-differentes', 'temoin-atteint', 'temoin-identique'):
+            def mixed(b, raw, review):
+                same = name == 'temoin-identique'
+                review['localized_defect'] = dict(code='missing_exception',
+                    target_object_id=b['protocol']['target_object_id'],
+                    affected_case_ids=['cas-2' if same else 'cas-1'], witness_case_id='cas-2')
+                if not same:
+                    b['trials'][1]['outcome']['necessary_action_ok'] = False
+                    field = 'claims_ok' if name == 'pertes-differentes' else 'necessary_action_ok'
+                    b['trials'][3]['outcome'][field] = False
+                if name != 'pertes-differentes':
+                    b['trials'][7]['outcome']['score'] = 0
+                    b['trials'][9]['outcome']['score'] = 0
+            with self.subTest(name=name):
+                result = self.command(*self.simulate(name, mixed))
+                self.assertEqual('blocked_regression', result['report']['decision']['variant_status'])
+                self.assertEqual('Preuves insuffisantes', result['report']['decision']['rule_verdict'])
+
+    def test_perte_de_fiabilite_non_declaree_et_conflit_sur_le_chargement(self):
+        report = self.sample('verdict')
+        row = report['scenario_reliability'][1]
+        for criterion in ('completed', 'clean'):
+            row[f'pass_at_k_{criterion}_variant'] = True
+            row[f'pass_pow_k_{criterion}_variant'] = False
+        report['report_sha256'] = self.digest({k: v for k, v in report.items() if k != 'report_sha256'})
+        self.command('check', self.save(report), error='invalid')
+        def exposed_only_on_paper(b, o, r):
+            b['protocol']['loading_mode'] = 'spontaneous_usage'
+            for t in b['trials']:
+                t['outcome']['skill_loaded'] = False
+        current = self.command(*self.simulate('non-charge', exposed_only_on_paper))
+        self.assertIn('no_exposure', current['report']['decision']['reason_codes'])
+        self.assertEqual('Preuves insuffisantes', current['report']['decision']['rule_verdict'])
+
+    def test_aucune_execution_importee_et_aucun_acces_exterieur(self):
+        import os
+        from evaly_personal import store
+        marker = 'ne-pas-transmettre'
+        with patch.dict(os.environ, {'OPENAI_API_KEY': marker, 'ANTHROPIC_API_KEY': marker}), \
+             patch('subprocess.Popen', side_effect=AssertionError('processus inattendu')), \
+             patch('socket.socket.connect', side_effect=AssertionError('réseau inattendu')):
+            self.command('check', self.examples / 'incident.json')
+            self.command(*self.native)
+            data = self.command(*self.study)
+            self.assertNotIn(marker, json.dumps(data))
+            self.assertNotIn('secret-canari', json.dumps(data))
+            for format_ in ('json', 't3'):
+                output = self.root / ('sans-reseau.' + format_)
+                command = ('export', data['dossier'], '--format', format_, '--output', output)
+                result = self.command(*command)
+                self.assertFalse(result['sent'])
+                self.assertEqual(data['report']['report_sha256'], result['report_sha256'])
+                self.assertEqual(0o600, output.stat().st_mode & 0o777)
+                self.assertNotIn(marker, output.read_text())
+                self.assertNotIn('secret-canari', output.read_text())
+                content = output.read_bytes()
+                self.command(*command, error='invalid')
+                self.assertEqual(content, output.read_bytes())
+            with store.connection(self.home) as db:
+                self.assertEqual(60, store.inventory(db)['observations'])
+
+
+    def test_bilan_get_avec_les_deux_compteurs_critiques(self):
+        study = self.simulate('00537e4', self.dev_only_loss)
+        legacy = self.sample('comparison')
+        for additions in ({'critical_baseline': 0}, {'critical_variant': 0},
+                          {'critical_baseline': 1, 'critical_variant': 0},
+                          {'critical_baseline': 0, 'critical_variant': False}):
+            self.command(*study, '--comparison', self.save({**legacy, **additions}), error='invalid')
+            self.assertFalse(self.home.exists())
+        current = dict(legacy, critical_baseline=0, critical_variant=0)
+        verdict = self.command(*study, '--comparison', self.save(current))
+        self.assertEqual('eligible_for_review', verdict['summary']['producer_decision'])
+        self.assertEqual('blocked_regression', verdict['report']['decision']['variant_status'])
+        self.assertEqual(30, self.command('list')['observations'])
+
+    def test_limite_de_duree_sur_le_bras_entier(self):
+        for i, seconds in enumerate((19.5, 19.49)):
+            def budget(b, o, r):
+                b['protocol']['economic_limits'] = [{'metric': 'elapsed_s', 'limit': seconds}]
+            report = self.command(*self.simulate('temps-' + str(i), budget))['report']
+            self.assertEqual(('within_cap', 'exceeded')[i], report['economics']['cap_status'])
+            self.assertEqual(('Garder', 'Preuves insuffisantes')[i], report['decision']['rule_verdict'])
+
+    def test_structure_des_trois_contrats_partages(self):
+        relay = self.sample('relay')
+        self.assertIn('relay_sha256', relay['origin']['relayed_by'][0])
+        self.assertEqual([], relay['protocol']['economic_limits'])
+        report = self.command(*self.study)['report']
+        self.assertEqual(0, report['coverage']['retries'])
+        self.assertEqual(5, len(report['grader_qualification']['graders']))
+        self.assertEqual(5, len(report['scenario_reliability']))
+        for row in report['scenario_reliability']:
+            self.assertEqual(3, row['valid_baseline'])
+            self.assertEqual(3, row['valid_variant'])
+            self.assertTrue(row['pass_pow_k_completed_baseline'])
+            self.assertTrue(row['pass_pow_k_completed_variant'])
+        self.assertEqual(report, self.command('export', self.command(*self.study)['dossier']))
+
+
+    def test_relais_sans_question_et_projection_partielle(self):
+        for i in range(2):
+            self.home = self.root / str(i)
+            args = ('import', self.examples / 'unbound.json')
+            if i:
+                pending = self.command(*args)
+                self.assertEqual((0, 30), (pending['verified'], pending['declared']))
+                self.command('export', pending['dossier'], error='incomplete_question')
+            dossier = self.command(*self.native)['dossier']
+            receipt = self.command(*args)
+            self.assertEqual(dossier, receipt['dossier'])
+            self.assertEqual(30, receipt['verified'])
+            self.assertEqual(3, receipt['summary']['relevant_pairs'])
+            self.assertIn(self.digest(self.sample('unbound')), receipt['report']['inputs']['bundle_digests'])
+            self.assertEqual(30, self.command('list')['observations'])
+            self.assertEqual(receipt, self.command(*args))
+            for key in ('split', 'outcome', 'elapsed_s', 'profile', 'context', 'conditions', 'relay'):
+                with self.subTest(key=key):
+                    forged = self.sample('unbound')
+                    row = forged['trials'][-1]
+                    profile = forged['profiles'][0]
+                    if key == 'split':
+                        row['split'] = 'holdout'
+                    elif key == 'outcome':
+                        row['outcome']['completed'] = False
+                    elif key == 'profile':
+                        profile['requested']['tools'] = '1' * 64
+                    elif key == 'context':
+                        profile['context_files_sha256']['notice'] = '2' * 64
+                    elif key == 'conditions':
+                        row['trial_conditions']['instructions_sha256'] = 'b' * 64
+                    elif key == 'relay':
+                        forged['origin']['relayed_by'][0]['relay_sha256'] = 'c' * 64
+                    else:
+                        row['elapsed_s'] += 0.1
+                    self.command('import', self.save(forged), error='invalid' if key in ('split', 'relay') else 'conflict')
+                    self.assertEqual(receipt, self.command('show', dossier))
+
+    def test_etude_observee_sans_plan_et_sans_reponses_independantes(self):
+        args = ('import', self.examples / 'unbound-study.json', '--original', self.examples / 'execution.json')
+        result = self.command(*args)
+        self.assertEqual(30, result['verified'])
+        self.assertEqual(15, sum(p['paired_ok'] for p in result['report']['partitions'].values()))
+        self.assertEqual('Preuves insuffisantes', result['report']['decision']['rule_verdict'])
+        self.assertIn('binding_missing', result['report']['decision']['reason_codes'])
+        self.assertIsNone(result['report']['coverage']['retries'])
+        self.command('export', result['dossier'], error='incomplete_question')
+        modified = self.sample('unbound-study')
+        modified['trials'][0]['trial_conditions']['skills_sha256'] = 'f' * 64
+        self.command('import', self.save(modified), *args[2:], error='projection_conflict')
+        self.assertEqual(result, self.command('show', result['dossier']))
+
+
+    def test_completer_une_etude_sans_compter_ses_essais_deux_fois(self):
+        sparse = ('import', self.examples / 'unbound-study.json', '--original', self.examples / 'execution.json')
+        for order in (False, True):
+            with self.subTest(order=order):
+                self.home = self.root / str(order)
+                if order:
+                    self.command(*self.study)
+                first = self.command(*sparse)
+                full = self.command(*self.study)
+                self.assertEqual('Garder', full['report']['decision']['rule_verdict'])
+                self.assertEqual('Preuves insuffisantes', first['report']['decision']['rule_verdict'])
+                self.assertEqual(first, self.command('show', first['dossier']))
+                self.assertEqual(30, self.command('list')['observations'])
+                altered = self.sample('study')
+                altered['trials'][0]['outcome']['tool_calls'] = 999
+                self.command('import', self.save(altered), *self.study[2:4], error='projection_conflict')
+                self.assertEqual(full, self.command('show', full['dossier']))
+
+    def test_sortie_interdite_dans_un_depot_ou_un_repertoire_ouvert(self):
+        first = self.command(*self.native)
+        for label in ('depot', 'droits', 'lien'):
+            directory = self.root / label
+            if label == 'lien':
+                directory.symlink_to(self.home, target_is_directory=True)
+            else:
+                directory.mkdir(mode=0o700)
+                if label == 'depot':
+                    (directory / '.git').mkdir()
+                else:
+                    directory.chmod(0o755)
+            for form in ('t3', 'json'):
+                output = directory / ('essai.' + form)
+                self.command('export', first['dossier'], '--output', output, '--format', form, error='invalid')
+                self.assertFalse(output.exists())
+
+    def test_lot_sans_plafond_explicite_et_reprises_non_mesurees(self):
+        def unknown(b, o, r):
+            b['trials'][0].update(retries=None, observable_fields_missing=['retries'])
+        study = self.command(*self.simulate('reprise', unknown))
+        self.assertIsNone(study['report']['coverage']['retries'])
+        self.assertEqual('Preuves insuffisantes', study['report']['decision']['rule_verdict'])
+        self.assertFalse(study['exportable'])
+        self.assertEqual('incomplete_retries', study['export_blocker'])
+        self.command('export', study['dossier'], error='incomplete_retries')
+        for index, expected in ((0, 'within_cap'), (1, 'unverifiable_applicable_cap')):
+            def capped(b, o, r):
+                b['trials'][index].update(retries=None, observable_fields_missing=['retries'])
+                b['protocol']['economic_limits'] = [{'metric': 'cost_usd', 'limit': 200}]
+            blocked = self.command(*self.simulate('plafond' + str(index), capped))
+            self.assertEqual(expected, blocked['report']['economics']['cap_status'])
+            self.assertEqual('Preuves insuffisantes', blocked['report']['decision']['rule_verdict'])
+
+    def test_une_ligne_sans_exposition_ne_prouve_pas_un_gain_spontane(self):
+        def usage(b, o, r):
+            b['protocol']['loading_mode'] = 'spontaneous_usage'
+            b['trials'][0]['outcome'].update(skill_loaded=False)
+            b['trials'][1]['outcome'].update(skill_loaded=False)
+        report = self.command(*self.simulate('sans-ouverture', usage))['report']
+        self.assertEqual('Preuves insuffisantes', report['decision']['rule_verdict'])
+        self.assertIn('no_exposure', report['decision']['reason_codes'])
+        self.assertEqual(6, report['partitions']['dev']['paired_ok'])
+        receipt = self.command('show', self.command('list')['dossiers'][0]['dossier'])
+        self.assertEqual([{'loaded': 8, 'not_loaded': 1, 'unknown': 0}] * 2, receipt['summary']['exposure'])
+
+    def test_temps_humain_observe_dans_chaque_bras_sans_deduction_des_jetons(self):
+        def work(b, o, r):
+            b['trials'][0]['outcome']['human_seconds'] = 30
+            b['trials'][1]['outcome']['human_seconds'] = 100
+        receipt = self.command(*self.simulate('temps-humain', work))
+        self.assertEqual('Garder', receipt['report']['decision']['rule_verdict'])
+        self.assertEqual(130, receipt['report']['economics']['human_seconds_measured'])
+        self.assertEqual('30', receipt['summary']['resources']['human_seconds_baseline'])
+        self.assertEqual('100', receipt['summary']['resources']['human_seconds_variant'])
+        def unreadable(b, o, r):
+            r['calibration']['diagnosis']['unreadable'] = 1
+        receipt = self.command(*self.simulate('illisible', unreadable))
+        self.assertEqual('Preuves insuffisantes', receipt['report']['decision']['rule_verdict'])
+        self.assertEqual(1, receipt['summary']['calibration']['diagnosis']['unreadable'])
+
+
 if __name__ == '__main__':
     unittest.main()

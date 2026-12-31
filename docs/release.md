@@ -13,6 +13,14 @@ La version calculée est passée au constructeur, injectée dans `benchmark.VERS
 
 En fin de livraison réussie, le workflow enregistre le statut de commit GitHub `evaly/release-receipt` sur le SHA livré (sans créer de tag ni accorder `contents: write`). Lors d’un push suivant, `prepare` recherche le dernier commit de `main` portant `evaly/release-receipt` en succès depuis l’ancre de versionnement afin de ne jamais perdre un changement produit non encore livré après une exécution interrompue ou un échec de déploiement.
 
+### Périmètre des évaluations personnelles
+
+Un commit qui touche `evaly_personal/` et seulement ce répertoire ou ses accompagnements J1 ne compte pas dans la version. La liste fermée `J1_COMPANIONS` figure dans [le calcul de version](../tools/release.py) et dans [le scénario de regroupement](../tests/test_release.py). Un accompagnement isolé, un chemin public ou un chemin hors liste conserve les règles habituelles. Git fournit les deux noms des renommages. Ce filtre s’applique à chaque commit hors fusion depuis l’ancre et depuis le dernier reçu, y compris au calcul du plancher.
+
+Sur un envoi vers `main`, `--event-base` identifie le commit qui précédait l’envoi. Le calcul examine aussi les différences entre les deux arbres pour repérer les résolutions de fusion. Un envoi entièrement privé donne une version nulle. Aucune construction de livraison, mise en production ni création de reçu ne suit. Un correctif public en attente reste dû au prochain envoi public, y compris documentaire. Une borne absente ou sans lien d’ascendance suspend le calcul. Le déclenchement manuel pour une préversion explicite garde son fonctionnement.
+
+Le paquet de production ne contient que les fichiers autorisés par [le constructeur](../tools/build_runtime.py). Les dossiers locaux et le module personnel en sont exclus.
+
 ## Preuves
 
 La CI PR exécute les tests, valide la syntaxe des workflows, construit deux fois le runtime et compare les octets. La chaîne de livraison produit un lot Actions vérifié contenant `benchmark-runtime.tar.gz`, `release-decision.json`, `build-receipt.json` et `SHA256SUMS`. Le service de déploiement vérifie ensuite la provenance, l’intégrité et la santé de la version livrée.
