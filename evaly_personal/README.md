@@ -127,6 +127,67 @@ uv run --offline --python 3.14.7 python -B -m evaly_personal --home "$registre" 
 
 Utiliser le champ `dossier` du reçu avec `show`, `web` ou `export`. Les deux vues affichent le même encadré de simulation et le même détail **Variabilité et limites du résultat**. Le rapport portable porte la politique `paired-situations-simulation`. Un lecteur externe peut omettre cet identifiant dans son résumé. Garder l’original avec le résultat de toute relecture.
 
+## Vérifier l’exécuteur J4 sur un serveur fictif
+
+Depuis la racine du dépôt, ces parcours ouvrent un serveur HTTP de test sur `127.0.0.1`. Ils utilisent deux textes fictifs et ne lisent aucun skill installé. Ils vérifient le dialogue, les arrêts, les imports et les deux vues. Les dépendances du fichier verrouillé doivent déjà être disponibles localement.
+
+```sh
+uv run --offline --with-requirements benchmark/requirements.lock --python 3.14.7 python -B -m unittest -v -k test_j4_ tests.test_parcours_complet.ParcoursPersonnel
+```
+
+### Entrées et autorité
+
+`freeze-j4` lit la préparation, le certificat et les réglages privés. La commande crée un nouveau fichier `evaly/j4-frozen/v1`. Elle ne réécrit aucune entrée. Le certificat doit correspondre au rejeu local du corpus. L’empreinte du brouillon, puis celle du gel complet, engagent deux contenus différents. Le gel ne donne aucune autorisation d’exécution.
+
+```sh
+uv run --offline --python 3.14.7 python -B -m evaly_personal freeze-j4 "$preparation" --binding "$reglages" --certificate "$certificat" --output "$gel"
+```
+
+Le [contrat des réglages](j4_protocol.py) exige les champs suivants. Le [parcours de test](../tests/test_parcours_complet.py) en donne un exemple dans `j4_inputs`.
+
+| Champs | Règle |
+| --- | --- |
+| `draft_sha256`, `model_id`, `model_revision`, `effort`, `provider_only` | Reprendre le choix M1 inscrit dans le brouillon, y compris la révision canonique et la liste à un seul fournisseur. |
+| `provider_name` | Nom exact attendu dans la réponse. Chaque tour doit confirmer ce nom et la révision. Le routage interdit le repli et la collecte de données. |
+| `max_tokens`, `max_turns`, `timeout_s`, `max_request_cost_usd` | Fixer les bornes par réponse, par essai et par requête avant la collecte. Le coût maximal doit couvrir tout le tour, historique compris. |
+| `skill_description`, `j4b_cost_cap_usd`, `usage_references` | Fournir une description commune aux deux versions. Pour J4b, fixer un plafond séparé et donner pour chaque cas CI les champs `head_sha`, `code`, `diagnostic`, `logs`. Pour J4a seul, utiliser `null` et `{}` pour les deux derniers champs de réglage. |
+
+`run-j4` exige le gel fictif, son empreinte attendue, les deux fichiers privés S0 et S1 et un dossier de sortie neuf. La commande refuse un gel réel, une empreinte divergente et un texte modifié. Elle contacte uniquement le port local indiqué. Elle ne suit aucune redirection.
+
+```sh
+uv run --offline --with-requirements benchmark/requirements.lock --python 3.14.7 python -B -m evaly_personal run-j4 "$gel" --expected-sha256 "$empreinte" --lot j4a --s0 "$s0" --s1 "$s1" --loopback-port "$port" --output "$sortie"
+```
+
+Pour un usage ultérieur autorisé, [run_authorized](j4_runner.py) exige un appelant de confiance qui fournit le lot, l’empreinte approuvée et le transport authentifié. Ce dernier doit effectuer un seul envoi, respecter le délai et retourner les octets reçus. La commande locale ne fournit ni transport distant ni accès aux identifiants. Une autorisation distincte reste nécessaire avant tout appel réel.
+
+### Ordre des essais et limites
+
+```text
+J4a    48 essais A1/A2  ->  aa.json  ->  aa-check --preregistered
+                                          | inconclusive  ->  arrêt
+                                          | clear         ->  96 essais A/B/C/D
+                                                               ->  vérification A/A contre A/B
+J4b    30 essais A/B    ->  mesure du déclenchement dans un autre dossier
+```
+
+Le [contrôle préalable](noise.py) relit la pièce A/A et confronte les cas, les profils et les conditions au gel. Une mesure requise absente ou un désaccord sur la qualité ou les erreurs arrête le lot. Aucun résultat A/B n’est anticipé. La commande suivante reproduit le calcul du fichier `aa_gate.json`.
+
+```sh
+uv run --offline --python 3.14.7 python -B -m evaly_personal aa-check "$sortie/aa.json" --preregistered "$gel"
+```
+
+Chaque essai commence avec un dialogue vide. Le modèle reçoit la demande, le seul texte chargé et les définitions de trois outils. Les appels passent par [les outils fictifs](ci_protocol.py). J4b propose le chargement facultatif par la réponse initiale `<load:ci-debug>`. Le texte choisi arrive seulement après cette demande. Cette mesure décrit le choix dans ce dialogue. Elle ne démontre pas le comportement du sélecteur natif d’un autre agent. Les deux témoins hors CI mesurent les déclenchements abusifs. Leur qualité rédactionnelle reste inconnue.
+
+Le [budget](j4_budget.py) additionne les valeurs décimales de `/usage/cost` et mesure le temps avec une horloge monotone. Avant chaque envoi, le maximum du prochain tour doit tenir dans les 10 USD de J4a, A/A compris, ou dans le plafond distinct de J4b. Chaque bras variant dispose en outre de 2 USD et 1 200 secondes cumulées. Un prix absent, un incident de transport ou un dépassement de la borne arrête le lot sans réessai. Un prix inconnu reste inconnu. Une borne sous-estimée ne protège pas contre une surfacturation du dernier appel déjà envoyé.
+
+### Relire les preuves
+
+`result.json` consigne le statut, le coût connu et le motif d’arrêt éventuel. Le journal de réservation et les observations restent privés. Après un arrêt, vérifier le journal avant toute nouvelle tentative. Un nouveau dossier démarre un nouveau compteur. Un lot incomplet ne vaut aucune conclusion.
+
+J4a conserve 144 observations. `aa.json` et `study.json` sont deux lots disjoints de 48 essais au format `sf/eval-evidence-bundle/v1`. Seul A/B décide du paragraphe. Les preuves engagent aussi C et D. J4b produit sa propre étude de 30 essais. Les commandes `check`, `aa-check --against` pour J4a et `import --original … --review …` du parcours précédent s’appliquent aux pièces correspondantes.
+
+Le [rejeu](j4_evidence.py) reconstruit les traces, les coûts, les notes et les projections à partir des tours conservés dans l’expertise. Le relevé `execution.json` suit le format GET sans invoquer GET. Conserver les pièces originales et les deux textes privés pour un nouvel examen. L’import ne contacte aucun serveur et ne transmet aucune réponse brute aux deux vues.
+
 ## Préparer ses propres pièces
 
 - **Fleet.** `bind --help` décrit les deux profils, les cas visés, les témoins, le changement et l’exposition. `bind` lie la question au lot, à ses cas, au contexte et au fichier choisi avec `--support`. À l’import, présenter les mêmes pièces. `--comparison` permet de vérifier en plus le bilan Fleet et ses exclusions avec la sérialisation historique. Une ancienne réponse absente reste invérifiable.
