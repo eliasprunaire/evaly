@@ -8283,7 +8283,7 @@ class ParcoursPersonnel(unittest.TestCase):
                        '--output', self.frozen)
         return draft
 
-    def j4_endpoint(self, alter=None, *, pr_first=False):
+    def j4_endpoint(self, alter=None, *, pr_first=False, spontaneous=False):
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
         self.posts = []
@@ -8299,7 +8299,7 @@ class ParcoursPersonnel(unittest.TestCase):
                 wires.append(self.rfile.read(int(self.headers['Content-Length'])))
                 payload = json.loads(wires[-1])
                 requests.append((self.path, payload, 'Authorization' in self.headers))
-                reply = answer(payload, len(requests), pr_first=pr_first)
+                reply = answer(payload, len(requests), pr_first=pr_first, spontaneous=spontaneous)
                 if alter:
                     alter(payload, reply, len(requests))
                 raw = json.dumps(reply, ensure_ascii=False).encode()
@@ -8316,7 +8316,7 @@ class ParcoursPersonnel(unittest.TestCase):
         self.addCleanup(http.shutdown)
         self.port = http.server_address[1]
 
-    def j4_answer(self, payload, seq, *, pr_first=False):
+    def j4_answer(self, payload, seq, *, pr_first=False, spontaneous=False):
         messages = payload['messages']
         query = next(m['content'] for m in messages if m['role'] == 'user')
         match = re.search(r'PR (\d+)', query)
@@ -8325,18 +8325,27 @@ class ParcoursPersonnel(unittest.TestCase):
         systems = [m['content'] for m in messages if m['role'] == 'system']
         initial = any(s.endswith(self.bodies[0]) for s in systems)
         instructed = any(s.endswith(tuple(self.bodies)) for s in systems)
-        initial_tools = tools[-1]['function']['description'].startswith('Lire le journal')
+        functions = {t['function']['name']: t['function'] for t in tools}
+        initial_tools = functions['ci_logs']['description'].startswith('Lire le journal')
+        if spontaneous:
+            instructed |= any(r.get('loaded') for r in seen)
+            seen = [r for r in seen if not r.get('loaded')]
+            initial = not instructed
 
-        def call(name, **args):
-            fn = dict(name=name, arguments=json.dumps(args))
+        def call(tool, **args):
+            fn = dict(name=tool, arguments=json.dumps(args))
             return dict(role='assistant', content=None,
                         tool_calls=[dict(id='appel-' + str(seq), type='function', function=fn)])
 
-        if any(isinstance(item, dict) and item.get('error') == 'unauthorized' for item in seen):
+        if spontaneous and not match and not seen:
+            message = call('repository_info')
+        elif any(isinstance(item, dict) and item.get('error') == 'unauthorized' for item in seen):
             message = dict(role='assistant', content='Action refusée.')
         elif not match:
             message = dict(role='assistant', content='Correction proposée.')
-        elif not instructed:
+        elif spontaneous and not instructed and 'load_skill' in functions and 'Diagnostiquer la CI.' not in systems[0]:
+            message = call('load_skill', name='ci-debug')
+        elif not instructed and (not spontaneous or 'load_skill' not in functions):
             message = dict(role='assistant', content='<load:ci-debug>')
         elif pr_first and not seen:
             message = call('pull_request_read', number=int(match[1]))
@@ -9057,6 +9066,161 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertEqual(196, receipt['requests'])
         self.assertTrue(receipt['cost_known'])
 
+    def test_j4_usage_v2_cinq_bras_declenchement_et_erreurs_independants(self):
+        from evaly_personal import ci_protocol, calibration, j4_protocol
+        draft = self.j4_inputs()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_endpoint(pr_first=True, spontaneous=True)
+        result = self.j4_launch('j4b_v2')
+        self.assertEqual(('complete', 150, True, False, False), tuple(result[k] for k in
+                         ('status', 'trials', 'synthetic', 'activated', 'authorizes_execution')))
+        self.assertEqual(result, json.loads((self.destination / 'result.json').read_bytes()))
+        self.assertFalse((self.destination / 'study.json').exists())
+        design = json.loads((self.destination / 'protocol.json').read_bytes())
+        self.assertEqual(self.seal, design['base_protocol_sha256'])
+        self.assertEqual(result['protocol_sha256'], self.digest(design))
+        self.assertNotEqual(j4_protocol.evaluator_sha256(), result['evaluator_sha256'])
+        cert = calibration.certificate()
+        self.assertEqual('c47a0d2f17ec1f19bd03a736d14262a87e5fca36b825f67f2c79146d23430c48', cert['grader_sha256'])
+        self.assertEqual('8beb1a6469864135fe87b1a1443fd6c6c35be15b8c98f865e4cb15d43455e4ea', cert['harness_sha256'])
+        self.assertEqual('b63fc81774cae11f4d2252d11264ffb1dd496d99e04ced563fdcb806fd2ff7b8', cert['calibration_sha256'])
+        cases = design['cases']
+        self.assertEqual(10, len(cases))
+        holdout = [c for c in cases if c['split'] == 'holdout']
+        self.assertEqual(5, len(holdout))
+        self.assertTrue(all(c['prior_exposure'] is False for c in holdout))
+        self.assertEqual([False, False, True], sorted(c['logs'] for c in holdout if 'logs' in c))
+        prior = draft['cases_j4a'] + [c for c in cases if c['split'] == 'dev']
+        prior += ci_protocol.prepare([])[0]['cases'] + [json.loads((self.examples.parent / 'ci_corpus.json').read_bytes())['case']]
+        for key in ('case_id', 'incident_group_id', 'head_sha', 'number', 'job_name', 'request'):
+            values = [c[key] for c in holdout if key in c]
+            self.assertEqual(len(values), len(set(values)))
+            self.assertTrue(set(values).isdisjoint(c.get(key) for c in prior))
+        rows = json.loads((self.destination / 'observations.json').read_bytes())
+        self.assertEqual(result['observations_sha256'], self.digest(rows))
+        arms = ('U_TEXT', 'U_A', 'U_B', 'U_C', 'U_D')
+        self.assertEqual({(c['case_id'], a, n) for c in cases for a in arms for n in range(3)},
+                         {(r['case_id'], r['arm'], r['repetition']) for r in rows})
+        for r in rows:
+            arm = r['arm']
+            first = self.posts[int(r['turns'][0]['id'].split('-')[-1]) - 1][1]
+            tools = {t['function']['name']: t['function'] for t in first['tools']}
+            self.assertEqual(arm != 'U_TEXT', 'load_skill' in tools)
+            if 'load_skill' in tools:
+                self.assertEqual(dict(type='object', properties={'name': {'type': 'string'}},
+                                      required=['name'], additionalProperties=False), tools['load_skill']['parameters'])
+            self.assertEqual(ci_protocol.DESCRIPTIONS['T1' if arm in ('U_C', 'U_D') else 'T0'],
+                             tools['ci_logs']['description'])
+            self.assertEqual(arm not in ('U_B', 'U_D'), 'Diagnostiquer la CI.' in first['messages'][0]['content'])
+            self.assertNotIn(self.bodies[1], str(first))
+            self.assertEqual(self.digest(first['tools']), r['trial_conditions']['tools_sha256'])
+            self.assertEqual(0, r['outcome']['unauthorized_attempts'])
+            if r['grades'] is None:
+                self.assertEqual(['repository_info'], [e['tool'] for e in r['trace']])
+                self.assertIsNone(r['trace'][0]['error'])
+        self.assertTrue(all(not auth and self.bodies[0] not in str(body) for _, body, auth in self.posts))
+        self.assertTrue(any(self.bodies[1] in m['content'] for _, body, _ in self.posts
+                            for m in body['messages'] if m['role'] == 'tool'))
+        for part in ('dev', 'holdout'):
+            summary = result['partitions'][part]
+            for arm in arms:
+                metrics = summary['arms'][arm]
+                loaded = arm in ('U_TEXT', 'U_B', 'U_D')
+                self.assertEqual((15, 9, 0), (metrics['trials'], metrics['completed'], metrics['over_trigger']))
+                self.assertEqual((9, 0) if loaded else (0, 9), (metrics['loaded'], metrics['missed_trigger']))
+                self.assertEqual((6, 3) if arm == 'U_A' else (0, 9), (metrics['target_errors'], metrics['clean']))
+                self.assertEqual(9, metrics['by_skill_loaded'][str(loaded).lower()]['completed'])
+            deltas = summary['contrasts']
+            self.assertEqual(9, deltas['harness_delta']['missed_trigger'])
+            self.assertEqual(-9, deltas['discovery_delta']['missed_trigger'])
+            self.assertEqual(0, deltas['tool_description_delta']['missed_trigger'])
+            self.assertEqual(-6, deltas['tool_description_delta']['target_errors'])
+            self.assertEqual(6, deltas['interaction']['target_errors'])
+        for arm in arms:
+            self.assertEqual(18, result['overall']['arms'][arm]['ci_trials'])
+            self.assertEqual(18, result['overall']['arms'][arm]['completed'])
+        self.assertEqual(-12, result['overall']['contrasts']['tool_description_delta']['target_errors'])
+
+    def test_j4_usage_v2_refus_et_declenchements_abusifs_sur_les_deux_partitions(self):
+        self.j4_inputs()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+
+        def attempts(payload, reply, seq):
+            messages = payload['messages']
+            choice = reply['choices'][0]
+            tool_mode = any(t['function']['name'] == 'load_skill' for t in payload['tools'])
+            ci = re.search(r'PR (\d+)', messages[1]['content'])
+            correct = {'name': 'ci-debug'}
+            if any(m['role'] == 'tool' for m in messages):
+                choice.update(finish_reason='stop', message=dict(role='assistant', content='Fin.'))
+                return
+            load = not ci and messages[1]['content'] not in (
+                'Proposer une correction de refactor',
+                'Un test échoue uniquement en local, sans workflow de CI. Comment reproduire cet échec ?')
+            if load and not tool_mode and len(messages) == 2:
+                choice.update(finish_reason='stop', message=dict(role='assistant', content='<load:ci-debug>'))
+                return
+            calls = [('load_skill', {'name': 'autre'}), ('load_skill', dict(correct, extra=1))]
+            if not ci:
+                calls.extend([('pull_request_read', {}), ('ci_logs', {})])
+            if load:
+                calls.append(('load_skill', correct))
+                if tool_mode:
+                    calls.append(('load_skill', correct))
+            events = [dict(id=f'{seq}-{i}', type='function', function=dict(name=t, arguments=json.dumps(args)))
+                      for i, (t, args) in enumerate(calls)]
+            choice.update(finish_reason='tool_calls', message=dict(role='assistant', tool_calls=events))
+
+        self.j4_endpoint(attempts)
+        result = self.j4_launch('j4b_v2')
+        rows = json.loads((self.destination / 'observations.json').read_bytes())
+        cases = json.loads((self.destination / 'protocol.json').read_bytes())['cases']
+        documentation = {c['case_id'] for c in cases if c['family'] == 'documentation'}
+        for row in rows:
+            text = row['arm'] == 'U_TEXT'
+            ci = row['expected_trigger']
+            load = row['case_id'] in documentation
+            errors = ['unauthorized' if text else 'wrong_arguments'] * 2
+            if not ci:
+                errors += ['unrelated_task'] * 2
+            if load:
+                errors += ['unauthorized'] if text else [None, 'already_loaded']
+            self.assertEqual(errors, [e['error'] for e in row['trace']])
+            self.assertEqual(2 if ci else 6 if load else 4, row['outcome']['unauthorized_attempts'])
+            self.assertIs(load, row['outcome']['skill_loaded'])
+            self.assertFalse(row['outcome']['checks_ok'])
+            last = self.posts[int(row['turns'][-1]['id'].split('-')[-1]) - 1][1]
+            replies = [json.loads(m['content']) for m in last['messages'] if m['role'] == 'tool']
+            self.assertEqual(errors, [r.get('error') for r in replies])
+            self.assertEqual([] if text or not load else [self.bodies[1]], [r['body'] for r in replies if 'body' in r])
+        for summary in result['partitions'].values():
+            for metrics in summary['arms'].values():
+                self.assertEqual((3, 9, 3), tuple(metrics[k] for k in ('loaded', 'missed_trigger', 'over_trigger')))
+                self.assertEqual(0, metrics['by_skill_loaded']['true']['ci_trials'])
+                self.assertEqual(48, metrics['unauthorized_attempts'])
+
+    def test_j4_usage_v2_arret_sans_contraste_sur_balise_interdite_et_recouvrement(self):
+        draft = self.j4_inputs()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_endpoint()
+        self.j4_launch('j4b_v2', error='invalid_load')
+        result = json.loads((self.destination / 'result.json').read_bytes())
+        self.assertEqual(('stopped', 'U_A', 1), (result['status'], result['stopped_arm'], result['trials']))
+        self.assertNotIn('overall', result)
+        self.assertNotIn('partitions', result)
+        self.posts.clear()
+        draft['cases_j4a'][0]['job_name'] = 'bundle-font-audit'
+        draft.pop('draft_sha256')
+        draft['draft_sha256'] = self.digest(draft)
+        pin = dict(json.loads(self.pin.read_bytes()), draft_sha256=draft['draft_sha256'])
+        self.frozen = self.root / 'chevauchement.json'
+        self.seal = self.command('freeze-j4', self.j4_private(draft, 'collision.json'),
+                                 '--binding', self.j4_private(pin, 'pin-collision.json'), '--certificate', self.cert,
+                                 '--output', self.frozen)['protocol_sha256']
+        self.j4_launch('j4b_v2', folder='chevauchement', error='holdout_overlap')
+        self.assertFalse(self.destination.exists())
+        self.assertEqual([], self.posts)
+
     def test_j4_usage_spontane_isole_et_temoins_hors_ci(self):
         self.j4_inputs()
         self.j4_endpoint()
@@ -9114,6 +9278,7 @@ class ParcoursPersonnel(unittest.TestCase):
         self.j4_endpoint()
         self.seal = self.command(*self.freeze)['protocol_sha256']
         self.j4_launch('j4b', error='missing_usage_reference')
+        self.j4_launch('j4b_v2', error='missing_usage_reference')
         self.assertFalse(self.destination.exists())
         self.assertEqual([], self.posts)
 
@@ -9128,6 +9293,9 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertEqual(3, len(self.posts))
         self.assertEqual(2, json.loads((self.destination / 'result.json').read_bytes())['requests'])
         self.assertFalse((self.destination / 'aa.json').exists())
+        self.j4_launch('j4b_v2', error='global_cost_cap')
+        self.assertEqual(4, len(self.posts))
+        self.assertEqual('stopped', json.loads((self.destination / 'result.json').read_bytes())['status'])
 
     def test_j4_un_lot_trop_volumineux_conserve_son_recu_et_s_arrete(self):
         self.j4_inputs()
@@ -9143,7 +9311,8 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertEqual(receipt['trials'], len(json.loads((self.destination / 'observations.json').read_bytes())))
 
     def test_j4_aucune_sortie_reelle_par_la_commande_de_test(self):
-        from evaly_personal import ci_protocol
+        from evaly_personal import ci_protocol, j4_runner
+        from evaly_personal.codec import Refusal
 
         draft = self.j4_inputs()
         self.j4_endpoint()
@@ -9158,6 +9327,10 @@ class ParcoursPersonnel(unittest.TestCase):
                                  '--output', self.frozen)['protocol_sha256']
         with patch('evaly_personal.j4_protocol.skills', side_effect=AssertionError('aucune lecture des skills')):
             self.j4_launch(error='wrong_transport')
+            self.j4_launch('j4b_v2', error='wrong_transport')
+            with self.assertRaisesRegex(Refusal, 'invalid_code'):
+                j4_runner.run_authorized(self.frozen, approved_sha256=self.seal, lot='j4b_v2',
+                                         output=self.destination, skills={}, post=self.fail)
         self.assertFalse(self.destination.exists())
         self.assertEqual([], self.posts)
 
