@@ -2,7 +2,8 @@
 
 from contextlib import closing
 from decimal import Decimal
-from http.client import HTTPConnection, HTTPException
+from hashlib import sha256
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import os
 from time import monotonic, monotonic_ns
 from uuid import uuid4
@@ -18,29 +19,88 @@ from .pairs import _json_number
 MAX_WIRE = 1024 * 1024
 
 
-def loopback(args):
-    """Aucune option d’URL, aucun proxy, aucune redirection, aucune lecture de clé."""
+def _exchange(connection, body, deadline, headers):
+    """Un seul POST. Le délai couvre aussi la lecture d’une réponse fragmentée."""
     from benchmark.provider_access import _deadline_guard, remaining_budget
 
+    with closing(connection) as conn:
+        conn.connect()
+        sock = conn.sock
+        if sock is None:
+            raise Refusal("transport_interrupted")
+        sock.settimeout(remaining_budget(deadline))
+        with _deadline_guard(sock, deadline):
+            conn.request("POST", protocol.ENDPOINT, body=body, headers=headers)
+            with closing(conn.getresponse()) as reply:
+                require(reply.status == 200, "http_status")
+                length = reply.length
+                require(length is None or 0 <= length <= MAX_WIRE, "invalid_response")
+                raw = reply.read(MAX_WIRE + 1)
+                remaining_budget(deadline)
+                require(len(raw) <= MAX_WIRE, "invalid_response")
+                require(length is None or len(raw) == length, "transport_interrupted")
+                return raw
+
+
+def _reject_reflection(raw, key):
+    """Refuser avant le journal, y compris les échappements JSON dans les arguments d’outils."""
+    require(key.encode() not in raw, "credential_reflected")
+    document = decode(raw)
+
+    def inspect(value, nested=False):
+        if type(value) is dict:
+            for k, v in value.items():
+                require(key not in k, "credential_reflected")
+                inspect(v, nested)
+        elif type(value) is list:
+            for item in value:
+                inspect(item, nested)
+        elif type(value) is str:
+            require(key not in value, "credential_reflected")
+            if not nested and "\\" in value:
+                try:
+                    inner = decode(value.encode())
+                except Refusal:
+                    return
+                inspect(inner, True)
+
+    inspect(document)
+
+
+def openrouter_post(api_key):
+    """Transport réservé à run_authorized. L’appelant fournit la clé en mémoire."""
+    from benchmark.transports import openrouter
+
+    key = openrouter.validate_key(api_key)
+
+    def post(path, body, timeout):
+        require(path == protocol.ENDPOINT == openrouter.PATH and openrouter.HOST == "openrouter.ai",
+                "invalid_endpoint")
+        require(type(timeout) in (float, int) and 0 < timeout <= 1200, "invalid_timeout")
+        require(type(body) is bytes and len(body) <= MAX_WIRE, "invalid_request")
+        _reject_reflection(body, key)
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key,
+                   "X-OpenRouter-Metadata": "enabled"}
+        deadline = monotonic() + timeout
+        try:
+            raw = _exchange(HTTPSConnection(openrouter.HOST, timeout=timeout), body, deadline, headers)
+        except (HTTPException, OSError):
+            raise Refusal("transport_interrupted") from None
+        _reject_reflection(raw, key)
+        return raw
+
+    return post
+
+
+def loopback(args):
+    """Aucune option d’URL, aucun proxy, aucune redirection, aucune lecture de clé."""
     port = args.loopback_port
     count(port, 65535, 1)
 
     def post(path, body, timeout):
-        deadline = monotonic() + timeout
-        with closing(HTTPConnection("127.0.0.1", port, timeout=timeout)) as conn:
-            conn.connect()
-            sock = conn.sock
-            if sock is None:
-                raise Refusal("transport_interrupted")
-            sock.settimeout(remaining_budget(deadline))
-            with _deadline_guard(sock, deadline):
-                conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
-                with closing(conn.getresponse()) as reply:
-                    require(reply.status == 200, "http_status")
-                    require(reply.length is None or reply.length <= MAX_WIRE, "invalid_response")
-                    raw = reply.read() if reply.length is not None else reply.read(MAX_WIRE + 1)
-                    remaining_budget(deadline)
-                    return raw
+        require(path == protocol.ENDPOINT, "invalid_endpoint")
+        return _exchange(HTTPConnection("127.0.0.1", port, timeout=timeout), body, monotonic() + timeout,
+                         {"Content-Type": "application/json"})
 
     return _run(args.file, expected_sha256=args.expected_sha256, lot=args.lot, output=args.output,
                 skills={"S0": args.s0, "S1": args.s1}, post=post, synthetic=True)
@@ -77,12 +137,11 @@ def _collect(dialogue, post, budget, journal, seen):
     start = monotonic_ns()
     try:
         while dialogue.answer is None:
-            body = dialogue.payload()
-            raw = canonical(body)
+            raw = dialogue.wire()
             require(len(raw) <= MAX_WIRE, "request_too_large")
             budget.allowance(arm, _elapsed(start))
             _log(journal, dict(event="reservation", arm=arm, case_id=dialogue.case["case_id"],
-                               repetition=dialogue.n, ordinal=budget.requests + 1, request_sha256=digest(body),
+                               repetition=dialogue.n, ordinal=budget.requests + 1, request_sha256=sha256(raw).hexdigest(),
                                reserved_usd=str(budget.reserve)))
             # La synchronisation du journal peut avoir consommé le temps restant.
             timeout = budget.before(arm, _elapsed(start))
@@ -95,7 +154,7 @@ def _collect(dialogue, post, budget, journal, seen):
             budget.charge(arm, response)
             _log(journal, dict(event="cost", ordinal=budget.requests, cost_usd=response["usage"]["cost"],
                                response_sha256=digest(response)))
-            dialogue.accept(response)
+            dialogue.accept(response, raw=reply)
             rid = response["id"]
             require(rid not in seen, "repeated_response")
             seen.add(rid)

@@ -147,13 +147,23 @@ def _compatible(valid, against, discordance):
 
 
 def measure(doc, against=None, *, preregistered=None):
+    from . import j4_evidence
+
     v1.bundle(doc)
     if preregistered is not None:
-        from .j4_evidence import check_control
         require(against is None, "invalid_contrast")
-        check_control(doc, preregistered)
+        j4_evidence.check_control(doc, preregistered)
     if against is not None:
         v1.bundle(against)
+    if any(d is not None and j4_evidence.marked(d) and any(
+            "model_revision_sha256" in p["observable_fields_missing"] for p in d["profiles"])
+            for d in (doc, against)):
+        unconfirmed: dict = dict(status="inconclusive", aa_sha256=None, issues=["model_revision_unconfirmed"],
+                                 coverage=pairs.coverage(doc, doc["trials"]))
+        if preregistered is not None:
+            unconfirmed.update(stage="before_contrast", protocol_sha256=preregistered["protocol_sha256"],
+                               authorizes_execution=False)
+        return unconfirmed
     left, right = _conditions(doc)
     valid, repeated = _match(doc, left, right, against)
     coverage = pairs.coverage(doc, doc["trials"])

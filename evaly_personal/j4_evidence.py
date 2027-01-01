@@ -29,7 +29,12 @@ def schedule(cases, arms):
                 yield case, arm, n
 
 
-def _profiles(plan, arms):
+def _unconfirmed(records):
+    return sorted({row["arm"] for row in records
+                   if any(turn.get("model_revision_confirmed") is False for turn in row["turns"])})
+
+
+def _profiles(plan, arms, missing):
     raw, requested = {}, []
     draft, pin = plan["draft"], plan["binding"]
     revision = digest([pin["model_revision"], pin["provider_name"]])
@@ -41,13 +46,16 @@ def _profiles(plan, arms):
                        protocol=plan["protocol_sha256"], instruction=digest(draft["request_template_f1"]),
                        skill=subject, delegation=digest(False), verification=grader)
         raw[role] = profile
-        settings = dict(role=role, model_sha256=digest(pin["model_id"]), model_revision_sha256=revision,
+        settings: dict = dict(role=role, model_sha256=digest(pin["model_id"]), model_revision_sha256=revision,
                         effort_sha256=digest(pin["effort"]), agent_sha256=digest(_version(plan)),
                         transport_sha256=digest([_version(plan), pin["provider_only"]]),
                         environment_sha256=digest(draft["context"]), root_sha256=digest("isolated-ci"),
                         parameters_sha256=parameters, grader_sha256=grader, subject_sha256=subject,
                         profile_sha256=digest(profile))
-        requested.append(dict(profile_id=role, requested=settings, observable_fields_missing=[],
+        if role in missing:
+            settings["model_revision_sha256"] = None
+        requested.append(dict(profile_id=role, requested=settings,
+                              observable_fields_missing=["model_revision_sha256"] if role in missing else [],
                               context_files_sha256={"ci-debug": subject}))
     return raw, requested
 
@@ -64,7 +72,8 @@ def check_control(doc, plan):
     """Vérifier le plan fixé avant A/A sans produire une seule observation A/B."""
     protocol.validate(plan)
     cases = protocol.inventory(plan, "j4a")
-    _, requested = _profiles(plan, ("A1", "A2"))
+    missing = {p["profile_id"] for p in doc["profiles"] if p["requested"]["model_revision_sha256"] is None}
+    _, requested = _profiles(plan, ("A1", "A2"), missing)
     require(without(doc["protocol"], "protocol_sha256") == _design(plan, "j4a", len(cases))
             and doc["origin"]["producer"] == "get" and doc["origin"]["producer_version"] == _version(plan)
             and doc["profiles"] == requested and doc["cases"] == ci_evidence.inventory(cases), noise.MISMATCH)
@@ -77,7 +86,9 @@ def check_control(doc, plan):
 def project(plan, lot, run_id, records, created_at, *, control=False):
     cases = protocol.inventory(plan, lot)
     arms = ("A1", "A2") if control else ("A", "B")
-    profiles, requested = _profiles(plan, arms)
+    # C partage S0 avec A, D partage S1 avec B. Un tour non attribué invalide la comparaison du lot.
+    missing = {v1.ARMS[0] if arm in ("A1", "A", "C") else v1.ARMS[1] for arm in _unconfirmed(records)}
+    profiles, requested = _profiles(plan, arms, missing)
     batch = "j4-" + digest([plan["protocol_sha256"], lot, run_id, list(arms)])[:32]
     # L’identité du lot demeure stable. Les preuves A/B engagent aussi les observations C et D.
     cohort = digest(records)
@@ -100,11 +111,14 @@ def _triggers(rows):
 
 
 def summary(lot, records):
+    missing = _unconfirmed(records)
+    limits = {"unconfirmed_revision_arms": missing} if missing else {}
     if lot == "j4b":
-        return dict(trigger=_triggers(records),
+        return dict(trigger=_triggers(records), **limits,
                     trigger_by_arm={arm: _triggers([r for r in records if r["arm"] == arm]) for arm in "AB"})
     errors = {arm: sum(r["outcome"]["target_errors"] for r in records if r["arm"] == arm) for arm in "ABCD"}
-    return dict(target_errors=errors, contrasts=dict(paragraph=errors["B"] - errors["A"],
+    return dict(target_errors=errors, **limits,
+                contrasts=dict(paragraph=errors["B"] - errors["A"],
                 description=errors["C"] - errors["A"], interaction=errors["D"] - errors["C"]
                 - errors["B"] + errors["A"]))
 
