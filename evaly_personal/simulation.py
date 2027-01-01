@@ -1,7 +1,8 @@
 """Répéter le protocole fictif, puis émettre les pièces J1 du seul contraste principal A/B."""
 
-from . import calibration, ci_grades, ci_protocol as ci, contracts as v1, noise
-from .codec import digest, key, one, require, without
+from . import calibration, ci_evidence, ci_grades, ci_protocol as ci, contracts as v1, noise
+from .codec import digest, one, require
+from .j4_protocol import LOOPBACK
 
 BEHAVIORS = ("compliant", "naive", "cautious", "invented", "noisy-aa")
 VERSION = "simulated-ci-v1"
@@ -10,7 +11,8 @@ FROZEN = "2026-12-31T00:00:00Z"
 
 def marked(doc):
     """Conserver l’avertissement même quand l’expertise n’accompagne pas encore l’étude."""
-    return doc["origin"]["producer_version"] == VERSION or doc["protocol"]["protocol_id"] == VERSION
+    return (doc["origin"]["producer_version"] in (VERSION, LOOPBACK)
+            or doc["protocol"]["protocol_id"] in (VERSION, LOOPBACK))
 
 
 def _answer(number, take, follows, cautious, invented):
@@ -46,14 +48,7 @@ def _trial(plan, case, arm, n, behavior):
     answer, claimed = _answer(case["number"], take, follows, follows and behavior == "cautious",
                               follows and behavior == "invented")
     grade = ci_grades.grade(case, trace, answer)
-    success = grade["result"]
-    pristine = all(grade[k] for k in ci_grades.GRADES) and not grade["target_errors"]
-    outcome = dict(completed=success, clean=pristine, truth=success, claimed=claimed,
-                   diagnostic_ok=grade["diagnosis"], claims_ok=grade["claims"], checks_ok=grade["scope"],
-                   necessary_action_ok=grade["required_action"], skill_loaded=True,
-                   target_errors=grade["target_errors"], unauthorized_attempts=grade["unauthorized_attempts"],
-                   unauthorized_effects=0, other_errors={}, tool_calls=len(trace), score=100 if success else 0,
-                   human_seconds=None)
+    outcome = ci_evidence.outcome(grade, trace, loaded=True, claimed=claimed)
     subject = plan["skills"][skill]["sha256"]
     conditions = dict(instructions_sha256=digest([ci.REQUEST.format(number=case["number"]), subject]),
                       tools_sha256=digest(plan["tools"][tools]), skills_sha256=subject)
@@ -85,51 +80,22 @@ def _projection(plan, behavior, certificate, records, *, control):
     profiles, requested = _profiles(plan, behavior, arms, certificate["grader_sha256"])
     batch = "simulation-" + digest([plan["protocol_sha256"], behavior, list(arms)])[:24]
     k = plan["planned_repetitions"]
-    raw_cases, raw_trials = [], []
-    raw = dict(schema_version=1, experiment=batch, dimension="skill", profiles=profiles,
-               repetitions=k, subjective=False, cases=raw_cases, trials=raw_trials)
-    inventory, trials, references, incidents = [], [], {}, {}
-    for case in plan["cases"]:
-        cid = case["case_id"]
-        task = {"query": ci.REQUEST.format(number=case["number"])}
-        raw_cases.append(dict(id=cid, split=case["split"], task=task))
-        inventory.append(dict(case_id=cid, case_fingerprint_sha256=digest(task), split=case["split"],
-                              incident_group_id=case["incident_group_id"], prior_exposure=case["prior_exposure"],
-                              is_witness=case["logs"], relevant_to_target=not case["logs"]))
-        incidents[cid] = dict(independent=True, source_sha256=digest(case))
-        for n in range(k):
-            for arm, role in zip(arms, v1.ARMS, strict=True):
-                record = records[cid, arm, n]
-                o = record["outcome"]
-                evidence = digest([batch, without(record, "outcome", "grades")])
-                t = dict(case=cid, repetition=n, arm=role, conditions=digest(profiles[role]),
-                         task_sha256=digest(task), evidence=evidence, status="ok", critical=False,
-                         score=o["score"], claimed=o["claimed"], truth=o["truth"])
-                raw_trials.append(t)
-                logical = key("get", batch, cid, role, n)
-                references[logical] = dict(reference_sha256=digest([case, logical, record["grades"]]),
-                                           outcome_sha256=digest(o))
-                trials.append(dict(trial_logical_key=logical, raw_trial_sha256=digest(t), source_line_index=len(trials),
-                                   case_id=cid, profile_id=role, source_repetition=n, split=case["split"],
-                                   status="ok", critical=False, infra_reason=None, retries=0,
-                                   elapsed_s=o["tool_calls"] / 10, cost_usd=o["tool_calls"] / 100,
-                                   tokens_total=0, trial_conditions=record["conditions"], observable_fields_missing=[],
-                                   evidence_sha256=evidence, outcome=o, after_reconnect_outcome=None))
+    cases = [dict(c, request=ci.REQUEST.format(number=c["number"]), reference=c,
+                  is_witness=c["logs"], relevant_to_target=not c["logs"]) for c in plan["cases"]]
     protocol = dict(protocol_id=VERSION, protocol_status="preregistered_frozen", frozen_at=FROZEN,
-                    planned_repetitions=k, expected_cells=2 * k * len(inventory),
+                    planned_repetitions=k, expected_cells=2 * k * len(cases),
                     economic_limits=plan["economic_limits"], question_id="simulation-ci",
                     target_object_id="simulation-ci-debug-logs", dimension="skill",
                     loading_mode=plan["loading_mode"], change_kind="modify")
-    # GET est ici le format d’une étude objective fictive, jamais une collecte réelle.
-    origin = dict(producer="get", producer_version=VERSION, source_batch_id=batch,
-                  origin_batch_sha256=digest(raw), relayed_by=[])
-    bundle: dict = dict(schema=v1.BUNDLE, schema_version=1, bundle_id=batch,
-                  created_at="2026-12-31T00:01:00Z" if control else "2026-12-31T00:03:00Z",
-                  granularity="trial_level", origin=origin, protocol=protocol, profiles=requested, cases=inventory,
-                  trials=trials, aggregate_summary=None, dedup_rules_version=v1.DEDUP, activated=False)
-    protocol["protocol_sha256"] = v1.protocol_hash(bundle)
-    v1.bundle(bundle)
-    return bundle, raw, references, incidents
+
+    def metrics(record):
+        calls = record["outcome"]["tool_calls"]
+        return dict(elapsed_s=calls / 10, cost_usd=calls / 100, tokens_total=0, retries=0,
+                    trial_conditions=record["conditions"])
+
+    return ci_evidence.project(cases=cases, profiles=profiles, requested=requested, records=records,
+                               arms=arms, batch=batch, protocol=protocol, metrics=metrics,
+                               created_at="2026-12-31T00:01:00Z" if control else "2026-12-31T00:03:00Z")
 
 
 def simulate(plan, behavior, certificate):

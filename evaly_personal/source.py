@@ -189,9 +189,15 @@ def attach_review(doc, proof, review: dict):
     require(proof["kind"] == "get", "invalid_review_origin")
     fields(review, "assessment_sha256 protocol_sha256 acquired_at grader_sha256 reference_sha256 "
            "calibration_sha256 calibration incidents noise leakage_checked independent_judgments "
-           "localized_defect", "aa aa_sha256 simulation")
-    from . import simulation
-    if "simulation" in review or simulation.marked(doc):
+           "localized_defect", "aa aa_sha256 simulation j4")
+    from . import j4_evidence, simulation
+    if "j4" in review or j4_evidence.marked(doc):
+        require("simulation" not in review and "j4" in review, "invalid_j4_evidence")
+        observed = j4_evidence.verify(doc, review)
+        proof["j4_sha256"] = digest(review["j4"])
+        if simulation.marked(doc) and "target_errors" in observed:
+            proof["simulation"] = observed
+    elif "simulation" in review or simulation.marked(doc):
         proof["simulation"] = simulation.verify(doc, review)
     for name in ("assessment_sha256", "protocol_sha256", "grader_sha256", "reference_sha256",
                  "calibration_sha256"):
@@ -210,7 +216,7 @@ def attach_review(doc, proof, review: dict):
     measured = noise.verify(doc, review)
     if "aa" in review:
         proof["aa_source_sha256"] = digest(review["aa"])
-    review = {**without(review, "aa", "aa_sha256", "simulation"), "noise": measured["status"]}
+    review = {**without(review, "aa", "aa_sha256", "simulation", "j4"), "noise": measured["status"]}
     if measured["status"] != "clear":
         restrictions.append("noise")
     if not review["leakage_checked"]:

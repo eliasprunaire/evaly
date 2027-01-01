@@ -1,7 +1,6 @@
-"""Evaly personnel. Importer et lire des preuves sans lancer d’agent."""
+"""Evaly personnel. Examiner des preuves et tester un exécuteur en boucle locale."""
 
 import argparse
-import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -11,6 +10,7 @@ from benchmark.storage import _private, _root_path
 from . import contracts as v1
 from . import calibration, ci_protocol, fleet, imports, noise, simulation, store
 from .codec import Refusal, canonical, read, read_bytes, require
+from .private import write as _write
 
 
 class Parser(argparse.ArgumentParser):
@@ -28,8 +28,21 @@ def parser():
     aa = commands.add_parser("aa-check", help="Mesurer deux exécutions à conditions identiques")
     aa.add_argument("file", type=Path)
     aa.add_argument("--batch", help="Nom du lot natif Fleet")
-    aa.add_argument("--against", type=Path, help="Lot A/B dont la référence doit correspondre à A1 et A2")
+    contrast = aa.add_mutually_exclusive_group()
+    contrast.add_argument("--against", type=Path, help="Lot A/B dont la référence doit correspondre à A1 et A2")
+    contrast.add_argument("--preregistered", type=Path, help="Protocole J4 figé avant tout essai A/B")
     aa.add_argument("--output", type=Path)
+    freeze = commands.add_parser("freeze-j4", allow_abbrev=False, help="Figer des entrées privées sans lancer d’essai")
+    freeze.add_argument("file", type=Path)
+    for arg in ("binding", "certificate", "output"):
+        freeze.add_argument("--" + arg, type=Path, required=True)
+    run = commands.add_parser("run-j4", allow_abbrev=False, help="Tester le protocole fictif sur 127.0.0.1 uniquement")
+    run.add_argument("file", type=Path)
+    run.add_argument("--lot", choices=("j4a", "j4b"), required=True)
+    run.add_argument("--expected-sha256", required=True)
+    run.add_argument("--loopback-port", type=int, required=True)
+    for arg in ("s0", "s1", "output"):
+        run.add_argument("--" + arg, type=Path, required=True)
     plan = commands.add_parser("prepare-ci", help="Préparer le plan fictif à quatre bras et le gabarit d’usage")
     plan.add_argument("--limits", type=Path, help="Fichier privé des plafonds fixés avant la répétition")
     plan.add_argument("--output", type=Path, required=True, help="Nouveau répertoire privé hors dépôt")
@@ -74,23 +87,6 @@ def parser():
     return cli
 
 
-def _write(path, content):
-    root = _root_path(Path(path).parent)
-    _private(root.lstat(), directory=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        _private(os.fstat(directory), directory=True)
-        require(os.path.samestat(root.lstat(), os.fstat(directory)), "invalid_output")
-        with os.fdopen(os.open(path.name, flags, 0o600, dir_fd=directory), "wb") as target:
-            _private(os.fstat(target.fileno()))
-            target.write(content)
-            target.flush()
-            os.fsync(target.fileno())
-    finally:
-        os.close(directory)
-
-
 def _directory(path, documents):
     root = _root_path(path)
     root.mkdir(mode=0o700)
@@ -100,6 +96,15 @@ def _directory(path, documents):
 
 def run(args):
     action = args.action
+    if action == "freeze-j4":
+        from . import j4_protocol, private
+        plan = j4_protocol.freeze(private.read(args.file), private.read(args.binding), private.read(args.certificate))
+        _write(args.output, canonical(plan))
+        return dict(protocol_sha256=plan["protocol_sha256"], synthetic=plan["draft"]["synthetic"],
+                    authorizes_execution=False)
+    if action == "run-j4":
+        from . import j4_runner
+        return j4_runner.loopback(args)
     if action == "calibrate":
         result = calibration.certificate()
         _write(args.output, canonical(result))
@@ -107,7 +112,11 @@ def run(args):
     if action == "aa-check":
         doc = (fleet.project(fleet.select(read_bytes(args.file), args.batch))[0]
                if args.batch else read(args.file))
-        result = noise.measure(doc, read(args.against) if args.against else None)
+        if args.preregistered:
+            from . import private
+            result = noise.measure(doc, preregistered=private.read(args.preregistered))
+        else:
+            result = noise.measure(doc, read(args.against) if args.against else None)
         if args.output:
             _write(args.output, canonical(result))
         return result

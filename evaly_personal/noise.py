@@ -146,8 +146,12 @@ def _compatible(valid, against, discordance):
     return all(not n or n < signal[c] for c, n in fluctuations.items())
 
 
-def measure(doc, against=None):
+def measure(doc, against=None, *, preregistered=None):
     v1.bundle(doc)
+    if preregistered is not None:
+        from .j4_evidence import check_control
+        require(against is None, "invalid_contrast")
+        check_control(doc, preregistered)
     if against is not None:
         v1.bundle(against)
     left, right = _conditions(doc)
@@ -157,6 +161,9 @@ def measure(doc, against=None):
     discordance = _discordance(valid)
     complete = (len(valid) * 2 == coverage["expected_cells"] and coverage["retries"] is not None
                 and doc["protocol"]["planned_repetitions"] == pairs.REPETITIONS)
+    if preregistered is not None and any(t["cost_usd"] is None or t["elapsed_s"] is None or t["retries"] != 0
+                                         for t in doc["trials"]):
+        complete = False
     issues = []
     if not complete:
         issues.append("incomplete")
@@ -166,7 +173,11 @@ def measure(doc, against=None):
         issues.append("false_adoption")
     if any(v["failed_checks"] for v in directions.values()):
         issues.append("failed_checks")
-    if not against:
+    if preregistered is not None:
+        # Avant le premier envoi A/B, aucun bénéfice observé ne peut justifier une fluctuation.
+        if any(m["measured"] != len(valid) or m["disagreements"] for m in discordance.values()):
+            issues.append("fluctuation")
+    elif not against:
         issues.append("missing_contrast")
     elif (len(against["trials"]) != coverage["expected_cells"]
           or any(t["status"] != "ok" for t in against["trials"])):
@@ -176,11 +187,14 @@ def measure(doc, against=None):
         issues.append("timing")
     elif not _compatible(valid, against, discordance):
         issues.append("fluctuation")
-    return dict(status="inconclusive" if issues else "clear", aa_sha256=None if issues else digest(doc),
-                issues=issues,
-                coverage=coverage, pairs=len(valid), repeated_evidence=repeated, directions=directions,
-                discordance=discordance,
-                resources={k: _resources(valid, against, k) for k in ("cost_usd", "elapsed_s")})
+    result: dict = dict(status="inconclusive" if issues else "clear", aa_sha256=None if issues else digest(doc),
+                        issues=issues, coverage=coverage, pairs=len(valid), repeated_evidence=repeated,
+                        directions=directions, discordance=discordance,
+                        resources={k: _resources(valid, against, k) for k in ("cost_usd", "elapsed_s")})
+    if preregistered is not None:
+        result.update(stage="before_contrast", protocol_sha256=preregistered["protocol_sha256"],
+                      authorizes_execution=False)
+    return result
 
 
 def verify(doc, review):
