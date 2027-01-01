@@ -41,7 +41,7 @@ def _tools(description):
     return [tool("repository_info", "Paramètres et capacités du dépôt courant, branches et worktrees."),
             tool("pull_request_read", "État de la PR et de ses contrôles.", ("number",),
                  number={"type": "integer"}, include={"type": "array", "items": {"type": "string"}}),
-            tool("ci_logs", description, ("number",), number={"type": "integer"}, check={"type": "string"})]
+            tool("ci_logs", description, ("number", "check"), number={"type": "integer"}, check={"type": "string"})]
 
 
 def _inventory():

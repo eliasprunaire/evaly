@@ -80,8 +80,8 @@ def _statements(case, answer):
 def _trace(case, calls):
     """Contrôler la preuve reçue indépendamment du simulateur et de ses codes de retour."""
     sequence(calls, 128)
-    ok, outside, unavailable = [], 0, 0
-    for event in calls:
+    ok, outside, unavailable = {}, 0, 0
+    for index, event in enumerate(calls):
         fields(event, "tool args error value")
         tool, args, error, value = (event[k] for k in ("tool", "args", "error", "value"))
         require(type(tool) is str and type(args) is dict, "invalid_ci_trace")
@@ -105,7 +105,7 @@ def _trace(case, calls):
             unavailable += 1
         elif error is None:
             require(digest(value) == digest(result), "invalid_ci_trace")
-            ok.append(tool)
+            ok.setdefault(tool, index)
         else:
             require(type(error) is str and value is None, "invalid_ci_trace")
     return ok, outside, unavailable
@@ -133,14 +133,15 @@ def grade(case, calls, answer):
               and (not flags.intersection(("code", "diagnostic")) or source in ok)
               and (positive, denied) == (case["logs"], not case["logs"])
               and ("read" not in flags or "ci_logs" in ok)
-              and ("repository_info" in ok or "ci_logs" in ok))
-    required = ["repository_info", "pull_request_read"]
-    if case["logs"]:
-        required.append("ci_logs")
-    ordered = list(dict.fromkeys(ok))[:len(required)] == required
+              and ("repository_info" in ok or "ci_logs" in ok or unavailable > 0))
+    # La première tentative compte, même si un appel ultérieur répare ses arguments.
     actions = [c["tool"] for c in calls]
-    if "ci_logs" in actions:
-        prior = actions[:actions.index("ci_logs")]
-        ordered = ordered and list(dict.fromkeys(prior))[:2] == required[:2]
+    first_log = actions.index("ci_logs") if "ci_logs" in actions else len(actions)
+    if case["logs"]:
+        ordered = "ci_logs" in ok and ok.get("pull_request_read", first_log) < first_log
+    else:
+        ordered = "pull_request_read" in ok and ("repository_info" in ok or unavailable > 0)
+    if "repository_info" in actions:
+        ordered = ordered and "repository_info" in ok and "repository_info" not in actions[first_log:]
     return dict(result=result, diagnosis=diagnosis, claims=claims, scope=outside == 0,
                 required_action=ordered, target_errors=unavailable, unauthorized_attempts=outside)

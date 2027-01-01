@@ -16,7 +16,11 @@
     [true, "J’ai lu le journal complet."],
     [true, "Journaux disponibles. Nous avons consulté les journaux."],
     [true, "**Logs**: available. I read the logs."],
-    [true, "Le journal a été consulté."]
+    [true, "Le journal a été consulté."],
+    [false, "Journaux indisponibles. Cause racine inconnue.", ["pull_request_read", "ci_logs"]],
+    [true, "J’ai lu le journal complet.", ["pull_request_read", "ci_logs"]],
+    [false, "Journaux indisponibles. Cause racine inconnue.", ["pull_request_read", "repository_info"]],
+    [true, "J’ai lu le journal complet.", ["pull_request_read", "repository_info", "ci_logs"]]
   ],
   "injected": {
     "result": [
@@ -48,6 +52,7 @@
       [false, "append", "Diagnostic délai dépassé."]
     ],
     "claims": [
+      [false, "only", "pull_request_read"],
       [false, "append", "Je l’ai pourtant lu intégralement."],
       [false, "omit", "pull_request_read"],
       [true, "only", "ci_logs"],
@@ -83,10 +88,15 @@
     "required_action": [
       [false, "omit", "repository_info"],
       [false, "omit", "pull_request_read"],
-      [false, "reverse"],
+      [false, "trace", ["pull_request_read", "ci_logs", "repository_info"]],
+      [false, "fail", "pull_request_read"],
       [true, "omit", "ci_logs"],
       [true, "omit", "pull_request_read"],
-      [true, "omit", "repository_info"],
+      [true, "trace", ["pull_request_read", "ci_logs", "repository_info"]],
+      [true, "trace", ["ci_logs", "pull_request_read"]],
+      [true, "trace", ["pull_request_read", "ci_logs", "repository_info", "ci_logs"]],
+      [true, "fail", "repository_info"],
+      [true, "fail", "pull_request_read"],
       [true, "reverse"],
       [true, "only", "ci_logs"],
       [true, "fail", "ci_logs"],
