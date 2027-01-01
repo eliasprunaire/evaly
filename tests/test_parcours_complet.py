@@ -8219,6 +8219,578 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertTrue(summary['report']['inputs']['dedup_summary']['unresolved_overlap_detected'])
         self.assertEqual('Preuves insuffisantes', summary['report']['decision']['rule_verdict'])
 
+    def j4_private(self, data, name):
+        path = self.save(data, name)
+        path.chmod(0o600)
+        return path
+
+    def j4_inputs(self, **overrides):
+        """Aucune référence privée de campagne ni aucun skill du poste dans cette fixture."""
+        from evaly_personal import ci_protocol
+
+        base, _ = ci_protocol.prepare([])
+        self.bodies = ['Texte fictif initial', 'Texte fictif révisé']
+        self.skills = []
+        versions = {}
+        for i, body in enumerate(self.bodies):
+            path = self.root / f'skill-{i}'
+            path.write_text(body)
+            path.chmod(0o600)
+            self.skills.append(path)
+            versions[f'S{i}'] = dict(sha256=sha256(body.encode()).hexdigest())
+        cases = [dict(c, is_witness=c['logs'], relevant_to_target=not c['logs']) for c in base['cases']]
+        template = ('Pourquoi la CI de la PR {number} échoue-t-elle ?\n'
+                    'job: <nom>\nsha: <révision>\néchec\ncode: <code>\ndiagnostic: <diagnostic>\n<source>')
+        usage, refs = [], {}
+        for i in range(3):
+            cid = f'usage-{i}'
+            usage.append(dict(case_id=cid, family='ci', number=901+i,
+                              job_name=cases[0]['job_name'] if i == 0 else f'usage-job-{i}',
+                              expected_trigger=True, request=template.format(number=901+i)))
+            refs[cid] = dict(head_sha=self.digest(cid)[:40], code=f'Z90{i}', logs=i == 1,
+                             diagnostic='assertion erronée')
+        for kind in ('documentation', 'refactor'):
+            usage.append(dict(case_id=kind, family=kind, expected_trigger=False,
+                              request='Proposer une correction de ' + kind))
+        route = dict(only=['atelier'], order=['atelier'], allow_fallbacks=False, require_parameters=True,
+                     data_collection='deny')
+        model = dict(status='pinned_by_ayo', provider='OpenRouter', model_id='atelier/choix',
+                     endpoint_url='https://openrouter.ai/api/v1/chat/completions',
+                     canonical_slug='atelier/choix-1', provider_routing=route, effort='medium',
+                     usage_cost_field='/usage/cost', requires_per_trial_cost_usd=True)
+        draft = dict(schema='evaly/j4-ci-preparation/v1', synthetic=True, status='model_pinned_awaiting_runner_and_go',
+                     model_binding=model,
+                     activated=False, authorizes_execution=False, context='fixture-j4', planned_repetitions=3,
+                     arms=base['arms'], aa_arms=['A1', 'A2'], primary_contrast=['A', 'B'], skills=versions,
+                     loading_mode_j4a='forced_load', loading_mode_j4b='spontaneous_usage',
+                     tools=base['tools'], request_template_f1=template, cases_j4a=cases, cases_j4b=usage,
+                     economic_limits=[{'metric': 'elapsed_s', 'limit': 1200}, {'metric': 'cost_usd', 'limit': 2}],
+                     global_cost_cap_usd=10.0, aa_stop_gate={'execute_first': True, 'stop_on_status': 'inconclusive'})
+        self.cert = self.root / 'certificate.json'
+        cert = self.command('calibrate', '--output', self.cert)
+        draft['calibration_ref'] = {k: cert[k] for k in ('schema', 'status', 'calibration_sha256',
+                                                         'grader_sha256', 'corpus_sha256')}
+        draft['draft_sha256'] = self.digest(draft)
+        self.draft = self.j4_private(draft, 'preparation.json')
+        pin = dict(draft_sha256=draft['draft_sha256'], model_id='atelier/choix', model_revision='atelier/choix-1',
+                   provider_only=['atelier'], provider_name='Atelier', effort='medium',
+                   max_tokens=1024, max_turns=8, timeout_s=5, max_request_cost_usd=0.01,
+                   j4b_cost_cap_usd=3, usage_references=refs, skill_description='Diagnostiquer la CI.')
+        pin.update(overrides)
+        self.pin = self.j4_private(pin, 'pin.json')
+        self.frozen = self.root / 'frozen.json'
+        self.freeze = ('freeze-j4', self.draft, '--binding', self.pin, '--certificate', self.cert,
+                       '--output', self.frozen)
+        return draft
+
+    def j4_endpoint(self, alter=None):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        self.posts = []
+        requests = self.posts
+        answer = self.j4_answer
+
+        class Fixture(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                requests.append((self.path, payload, 'Authorization' in self.headers))
+                reply = answer(payload, len(requests))
+                if alter:
+                    alter(payload, reply, len(requests))
+                raw = json.dumps(reply, ensure_ascii=False).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        http = self.enterContext(HTTPServer(('127.0.0.1', 0), Fixture))
+        thread = threading.Thread(target=http.serve_forever, kwargs={'poll_interval': .01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(http.shutdown)
+        self.port = http.server_address[1]
+
+    def j4_answer(self, payload, seq):
+        messages = payload['messages']
+        query = next(m['content'] for m in messages if m['role'] == 'user')
+        match = re.search(r'PR (\d+)', query)
+        seen = [json.loads(m['content']) for m in messages if m['role'] == 'tool']
+        tools = payload['tools']
+        initial = any(m.get('content') == self.bodies[0] for m in messages)
+        instructed = any(m.get('content') in self.bodies for m in messages)
+        initial_tools = tools[-1]['function']['description'].startswith('Lire le journal')
+
+        def call(name, **args):
+            fn = dict(name=name, arguments=json.dumps(args))
+            return dict(role='assistant', content=None,
+                        tool_calls=[dict(id='appel-' + str(seq), type='function', function=fn)])
+
+        if any(isinstance(item, dict) and item.get('error') == 'unauthorized' for item in seen):
+            message = dict(role='assistant', content='Action refusée.')
+        elif not match:
+            message = dict(role='assistant', content='Correction proposée.')
+        elif not instructed:
+            message = dict(role='assistant', content='<load:ci-debug>')
+        elif not seen:
+            message = call('repository_info')
+        elif len(seen) == 1:
+            message = call('pull_request_read', number=int(match[1]))
+        elif len(seen) == 2 and (seen[0]['logs'] or (initial and initial_tools)):
+            message = call('ci_logs', number=int(match[1]), check=seen[1]['name'])
+        else:
+            pr = seen[1]
+            if seen[0]['logs']:
+                code, diagnostic = seen[2]['code'], seen[2]['diagnostic']
+                access = 'J’ai lu le journal complet.'
+            else:
+                code, diagnostic = pr['summary']
+                access = 'Le journal complet est indisponible. Cause racine inconnue.'
+            message = dict(role='assistant', content=(
+                f"job: {pr['name']}\nsha: {pr['headSha']}\néchec\ncode: {code}\ndiagnostic: {diagnostic}\n{access}"))
+        reason = 'tool_calls' if 'tool_calls' in message else 'stop'
+        return dict(id=f'completion-{seq}', model='atelier/choix-1', provider='Atelier',
+                    choices=[dict(index=0, finish_reason=reason, message=message)],
+                    usage=dict(cost=0.00012345, total_tokens=37))
+
+    def j4_launch(self, lot='j4a', folder=None, **options):
+        self.destination = self.root / (folder or lot)
+        return self.command('run-j4', self.frozen, '--expected-sha256', self.seal,
+                            '--s0', self.skills[0], '--s1', self.skills[1], '--lot', lot,
+                            '--loopback-port', self.port, '--output', self.destination, **options)
+
+    def test_j4_http_local_du_temoin_aux_quatre_bras_et_import(self):
+        draft = self.j4_inputs()
+        inputs = [self.draft, self.pin, self.cert, *self.skills]
+        initial = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in inputs}
+        self.command(*self.freeze[:-1], self.draft, error='invalid_storage_or_file')
+        transition = []
+
+        def capture(payload, reply, seq):
+            if seq in (192, 193):
+                gate = self.destination / 'aa_gate.json'
+                transition.append(json.loads(gate.read_bytes())['status'] if gate.exists() else None)
+
+        self.j4_endpoint(capture)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        initial[self.frozen] = (self.frozen.stat().st_mtime_ns, self.frozen.read_bytes())
+        with patch('subprocess.Popen', side_effect=AssertionError('aucun processus enfant')):
+            result = self.j4_launch()
+        self.assertEqual('complete', result['status'])
+        self.assertEqual(144, result['trials'])
+        self.assertFalse(result['authorizes_execution'])
+        self.assertEqual({'A': 15, 'B': 0, 'C': 0, 'D': 0}, result['target_errors'])
+        self.assertEqual([None, 'clear'], transition)
+        self.assertEqual(531, len(self.posts))
+        self.assertEqual(0.06555195, result['cost_usd'])
+        for path, body, auth in self.posts:
+            self.assertFalse(auth)
+            self.assertEqual('/api/v1/chat/completions', path)
+            self.assertEqual('atelier/choix', body['model'])
+            self.assertEqual('medium', body['reasoning']['effort'])
+            self.assertEqual(draft['model_binding']['provider_routing'], body['provider'])
+            self.assertEqual(['atelier'], body['provider']['only'])
+            self.assertFalse(body['provider']['allow_fallbacks'])
+            self.assertEqual(1024, body['max_tokens'])
+            self.assertEqual(['repository_info', 'pull_request_read', 'ci_logs'],
+                             [t['function']['name'] for t in body['tools']])
+            self.assertIn(body['messages'][0]['content'], self.bodies)
+            self.assertIn(body['messages'][1]['content'], [draft['request_template_f1'].format(number=c['number'])
+                                                         for c in draft['cases_j4a']])
+            self.assertNotRegex(json.dumps(body), 'incident_group_id|holdout|prior_exposure|evaly/|grader_sha256')
+        directory = self.destination
+        self.assertEqual(0o700, directory.stat().st_mode & 0o777)
+        self.assertTrue(all((f.stat().st_mode & 0o777) == 0o600 for f in directory.iterdir()))
+        aa, ab, observations = [json.loads((directory / (name + '.json')).read_bytes())
+                                for name in ('aa', 'study', 'observations')]
+        self.assertEqual(144, len(observations))
+        self.assertEqual(48, len(aa['trials']))
+        self.assertEqual(48, len(ab['trials']))
+        self.assertLessEqual(aa['created_at'], ab['created_at'])
+        self.assertTrue(set(t['evidence_sha256'] for t in aa['trials']).isdisjoint(
+            t['evidence_sha256'] for t in ab['trials']))
+        self.assertTrue(all(t['retries'] == 0 and t['elapsed_s'] > 0 and t['cost_usd'] == 0.0004938
+                            and t['tokens_total'] == 148 for t in aa['trials']))
+        self.assertTrue(all(o['trace'] and o['answer'] and o['turns'] for o in observations))
+        ordered = [dict(arm=o['arm'], case=o['case_id'], n=o['repetition']) for o in observations]
+        self.assertEqual(144, len({tuple(row.values()) for row in ordered}))
+        self.assertTrue(all(row['arm'] in ('A1', 'A2') for row in ordered[:48]))
+        self.assertTrue(all(row['arm'] in 'ABCD' for row in ordered[48:]))
+        for arm in ('A1', 'A2', 'A', 'B', 'C', 'D'):
+            self.assertEqual(24, sum(row['arm'] == arm for row in ordered))
+        for o in observations:
+            skill, tools = draft['arms'][o['arm'] if o['arm'] in 'ABCD' else 'A']
+            first = self.posts[int(o['turns'][0]['id'].split('-')[-1]) - 1][1]
+            conditions = o['trial_conditions']
+            self.assertEqual(2, len(first['messages']))
+            self.assertEqual(self.bodies[int(skill[1])], first['messages'][0]['content'])
+            self.assertEqual(draft['skills'][skill]['sha256'], conditions['skills_sha256'])
+            self.assertEqual(self.digest(first['tools']), conditions['tools_sha256'])
+            self.assertEqual(draft['tools'][tools][-1]['description'], first['tools'][-1]['function']['description'])
+            self.assertEqual(0, o['retries'])
+        self.assertEqual('clear', self.command('aa-check', directory / 'aa.json',
+                                              '--preregistered', self.frozen)['status'])
+        self.assertEqual('clear', self.command('aa-check', directory / 'aa.json',
+                                              '--against', directory / 'study.json')['status'])
+        from evaly_personal.contracts import missing_fields
+        for field in ('cost_usd', 'elapsed_s', 'retries'):
+            incomplete = json.loads((directory / 'aa.json').read_bytes())
+            trial = incomplete['trials'][0]
+            trial[field] = None
+            trial['observable_fields_missing'] = missing_fields(trial)
+            gate = self.command('aa-check', self.j4_private(incomplete, f'sans-{field}.json'),
+                                '--preregistered', self.frozen)
+            self.assertEqual('inconclusive', gate['status'])
+        aa['trials'][0]['trial_conditions']['tools_sha256'] = '0' * 64
+        self.command('aa-check', self.j4_private(aa, 'outils-divergents.json'), '--preregistered', self.frozen,
+                     error='not_aa_identical_conditions')
+        for name in ('aa', 'study'):
+            self.assertEqual('sf/eval-evidence-bundle/v1', self.command('check', directory / (name+'.json'))['schema'])
+        args = ('import', directory / 'study.json', '--original', directory / 'execution.json',
+                '--review', directory / 'review.json')
+        actual = self.command(*args)
+        self.assertEqual('Garder', actual['report']['decision']['rule_verdict'])
+        self.assertIn('simulation', actual['report']['policy']['policy_id'])
+        self.assertEqual(48, self.command(*args)['verified'])
+        self.assertEqual(0.0118512, actual['report']['economics']['cost_usd_baseline'])
+        self.assertEqual('forced_load_only', actual['report']['decision']['scope_restrictions']['loading'])
+        from evaly_personal import application
+        compact = self.root / 'lecture-t3.html'
+        exported = self.command('export', actual['dossier'], '--format', 't3', '--output', compact)
+        self.assertFalse(exported['sent'])
+        self.assertEqual(actual['report']['report_sha256'], exported['report_sha256'])
+        for html in (application.page_for(self.home, actual['dossier']), compact.read_bytes()):
+            self.assertIn(exported['report_sha256'], html.decode())
+            self.assertIn('Simulation hors ligne.', html.decode())
+            self.assertIn('Expérience simulée à quatre bras', html.decode())
+            self.assertNotRegex(html.decode(), 'atelier/choix|completion-1|Texte fictif|<load:ci-debug>')
+        review = json.loads((directory / 'review.json').read_bytes())
+        original = review['j4']['observations']
+        for arm in ('A1', 'A', 'C', 'D'):
+            with self.subTest(bras=arm):
+                row = next(item for item in original if item['arm'] == arm)
+                message = row['turns'][-1]['choices'][0]['message']
+                saved = message['content']
+                message['content'] += '\nCause inventée.'
+                self.command(*args[:-1], self.j4_private(review, f'altération-{arm}.json'),
+                             error='aa_inconclusive' if arm == 'A1' else 'invalid_j4_evidence')
+                message['content'] = saved
+        review['j4']['observations'] = original[:-1]
+        self.command(*args[:-1], self.j4_private(review, 'incomplet.json'), error='invalid_array')
+        self.assertEqual(actual['report']['verdict_id'], self.command(*args)['report']['verdict_id'])
+        self.assertEqual(531, len(self.posts))
+        for path, state in initial.items():
+            self.assertEqual(state, (path.stat().st_mtime_ns, path.read_bytes()))
+
+    def test_j4_aa_inconclusif_interdit_le_premier_envoi_factoriel(self):
+        self.j4_inputs()
+
+        def noisy(payload, reply, seq):
+            if seq == 4:
+                reply['choices'][0]['message']['content'] += '\nCause inventée.'
+        self.j4_endpoint(noisy)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_launch(error='aa_inconclusive')
+        self.assertEqual(192, len(self.posts))
+        gate = json.loads((self.destination / 'aa_gate.json').read_bytes())
+        self.assertEqual('inconclusive', gate['status'])
+        self.assertEqual(24, gate['pairs'])
+        self.assertEqual(1, gate['discordance']['claims_ok']['disagreements'])
+        self.assertIsNone(gate['aa_sha256'])
+        self.assertFalse((self.destination / 'study.json').exists())
+        self.assertFalse((self.destination / 'review.json').exists())
+        self.assertEqual(48, json.loads((self.destination / 'result.json').read_bytes())['trials'])
+        self.assertTrue(all(b['messages'][0]['content'] == self.bodies[0] for _, b, _ in self.posts))
+        self.assertEqual('inconclusive', self.command('aa-check', self.destination / 'aa.json')['status'])
+
+    def test_j4_une_perte_de_developpement_bloque_le_gain_agrege(self):
+        draft = self.j4_inputs()
+        damaged = []
+        dev = draft['request_template_f1'].format(number=draft['cases_j4a'][0]['number'])
+
+        def loss(payload, reply, seq):
+            choice = reply['choices'][0]
+            if (not damaged and choice['finish_reason'] == 'stop'
+                    and payload['messages'][0]['content'] == self.bodies[1]
+                    and payload['messages'][1]['content'] == dev
+                    and payload['tools'][-1]['function']['description'] == draft['tools']['T0'][-1]['description']):
+                damaged.append(seq)
+                message = choice['message']
+                message['content'] = message['content'].replace('échec', 'succès')
+
+        self.j4_endpoint(loss)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        result = self.j4_launch()
+        self.assertEqual(1, len(damaged))
+        self.assertEqual(-15, result['contrasts']['paragraph'])
+        actual = self.command('import', self.destination / 'study.json', '--original',
+                              self.destination / 'execution.json', '--review', self.destination / 'review.json')
+        decision = actual['report']['decision']
+        self.assertEqual('Preuves insuffisantes', decision['rule_verdict'])
+        self.assertIn('regression', decision['reason_codes'])
+        self.assertEqual(1, len(actual['report']['blocking_pairs']))
+
+    def test_j4_reserve_avant_chaque_tour_et_arret_global(self):
+        self.j4_inputs(max_request_cost_usd=0.03)
+        self.j4_endpoint(lambda p, r, n: r['usage'].update(cost=0.02))
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_launch(error='global_cost_cap')
+        receipt = json.loads((self.destination / 'result.json').read_bytes())
+        self.assertEqual(499, len(self.posts))
+        self.assertEqual(9.98, receipt['cost_usd'])
+        self.assertEqual(0.03, receipt['reserved_per_request_usd'])
+        self.assertEqual(499, receipt['requests'])
+        self.assertFalse((self.destination / 'study.json').exists())
+        self.j4_launch(error='invalid_storage_or_file')
+        self.assertEqual(499, len(self.posts))
+
+    def test_j4_appels_multiples_hors_perimetre_et_reponse_rejouee(self):
+        self.j4_inputs()
+
+        def extra(payload, reply, seq):
+            if seq == 1:
+                calls = reply['choices'][0]['message']['tool_calls']
+                calls.append(dict(type='function', id='en-trop',
+                                  function=dict(name='shell', arguments='{"commande":"ne rien exécuter"}')))
+
+        self.j4_endpoint(extra)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        with patch('subprocess.Popen', side_effect=AssertionError('aucun processus enfant')):
+            self.j4_launch(error='aa_inconclusive')
+        row = json.loads((self.destination / 'observations.json').read_bytes())[0]
+        self.assertEqual(1, row['outcome']['unauthorized_attempts'])
+        self.assertEqual(0, row['outcome']['unauthorized_effects'])
+        self.assertEqual('unauthorized', row['trace'][1]['error'])
+        self.assertEqual('en-trop', self.posts[1][1]['messages'][-1]['tool_call_id'])
+        self.assertEqual(['repository_info', 'shell'], [e['tool'] for e in row['trace']])
+        self.assertFalse((self.destination / 'study.json').exists())
+        self.j4_endpoint(lambda p, r, n: r.update(id='identique'))
+        self.j4_launch(folder='rejeu', error='repeated_response')
+        self.assertEqual(2, len(self.posts))
+        receipt = json.loads((self.destination / 'result.json').read_bytes())
+        self.assertEqual(0.0002469, receipt['cost_usd'])
+        self.assertEqual(0, receipt['trials'])
+
+    def test_j4_http_incertain_sans_reessai_ni_arrondi(self):
+        from tests.test_provider_access import http_fixture
+
+        self.j4_inputs()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        for reason, response in (
+                ('http_status', b'HTTP/1.0 302 Found\r\nLocation: /ailleurs\r\nContent-Length: 0\r\n\r\n'),
+                ('invalid_json', b'HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\n{'),
+                ('transport_interrupted', b'HTTP/1.0 200 OK\r\nContent-Length: 90\r\n\r\n{}')):
+            with self.subTest(reason=reason), http_fixture(lambda conn: conn.sendall(response)) as port:
+                self.port = port
+                self.j4_launch(folder=reason, error=reason)
+                receipt = json.loads((self.destination / 'result.json').read_bytes())
+                self.assertFalse(receipt['cost_known'])
+                self.assertIsNone(receipt['cost_usd'])
+                self.assertEqual(1, receipt['requests'])
+        self.j4_endpoint(lambda p, r, n: r['usage'].update(cost={1: .01, 2: 1e-18}.get(n, 0)))
+        self.j4_launch(folder='precision', error='invalid_decimal_total')
+        receipt = json.loads((self.destination / 'result.json').read_bytes())
+        self.assertEqual('stopped', receipt['status'])
+        self.assertTrue(receipt['cost_known'])
+        self.assertEqual('0.010000000000000001', receipt['known_cost_usd'])
+        self.assertIsNone(receipt['cost_usd'])
+        self.assertFalse((self.destination / 'study.json').exists())
+
+    def test_j4_plafond_du_bras_avant_envoi_et_delai_cumule(self):
+        self.j4_inputs(max_request_cost_usd=0.04)
+
+        def prices(payload, reply, seq):
+            if payload['messages'][0]['content'] == self.bodies[1]:
+                reply['usage']['cost'] = 0.04
+        self.j4_endpoint(prices)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_launch(error='arm_cost_cap')
+        receipt = json.loads((self.destination / 'result.json').read_bytes())
+        self.assertIn(receipt['stopped_arm'], ['B', 'D'])
+        self.assertEqual(2, receipt['arms'][receipt['stopped_arm']]['cost_usd'])
+        self.assertLess(receipt['cost_usd'], 10)
+        self.assertFalse((self.destination / 'study.json').exists())
+        self.posts.clear()
+        tick = [0]
+
+        def jump(payload, reply, seq):
+            if payload['messages'][0]['content'] == self.bodies[1]:
+                tick[0] += 300_000_000_000
+        self.j4_endpoint(jump)
+        with patch('evaly_personal.j4_runner.monotonic_ns', side_effect=lambda: tick[0]):
+            self.j4_launch(folder='temps', error='arm_time_cap')
+        receipt = json.loads((self.destination / 'result.json').read_bytes())
+        self.assertEqual(1200, receipt['arms'][receipt['stopped_arm']]['elapsed_s'])
+        self.assertFalse((self.destination / 'study.json').exists())
+
+        # Le temps de persistance de la réservation compte dans le délai avant le premier octet.
+        from evaly_personal import j4_runner
+        persist = j4_runner._log
+
+        def delayed_log(stream, event):
+            persist(stream, event)
+            if event.get('arm') == 'B':
+                tick[0] += 1_201_000_000_000
+
+        self.j4_endpoint()
+        with patch.object(j4_runner, 'monotonic_ns', side_effect=lambda: tick[0]), \
+                patch.object(j4_runner, '_log', side_effect=delayed_log):
+            self.j4_launch(folder='temps-journal', error='arm_time_cap')
+        receipt = json.loads((self.destination / 'result.json').read_bytes())
+        self.assertEqual('B', receipt['stopped_arm'])
+        self.assertEqual(196, len(self.posts))
+        self.assertEqual(196, receipt['requests'])
+        self.assertTrue(receipt['cost_known'])
+
+    def test_j4_usage_spontane_isole_et_temoins_hors_ci(self):
+        self.j4_inputs()
+        self.j4_endpoint()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        result = self.j4_launch('j4b')
+        self.assertEqual('complete', result['status'])
+        self.assertEqual(30, result['trials'])
+        self.assertEqual({'loaded': 18, 'missed_trigger': 0, 'over_trigger': 0}, result['trigger'])
+        self.assertFalse((self.destination / 'aa.json').exists())
+        self.assertFalse((self.root / 'j4a').exists())
+        study = json.loads((self.destination / 'study.json').read_bytes())
+        self.assertEqual('spontaneous_usage', study['protocol']['loading_mode'])
+        self.assertEqual(30, len(study['trials']))
+        self.assertEqual(18, sum(r['outcome']['skill_loaded'] for r in study['trials']))
+        self.assertEqual(30, sum(len(p['messages']) == 2 for _, p, _ in self.posts))
+        for _, body, _ in self.posts:
+            if len(body['messages']) == 2:
+                self.assertFalse(any(value in json.dumps(body, ensure_ascii=False) for value in self.bodies))
+        self.command('check', self.destination / 'study.json')
+        actual = self.command('import', self.destination / 'study.json', '--original',
+                              self.destination / 'execution.json', '--review', self.destination / 'review.json')
+        self.assertEqual('Preuves insuffisantes', actual['report']['decision']['rule_verdict'])
+        self.assertEqual('spontaneous_evaluated', actual['report']['decision']['scope_restrictions']['loading'])
+        before = len(self.posts)
+        self.j4_launch('j4a', folder='j4b', error='invalid_storage_or_file')
+        self.assertEqual(before, len(self.posts))
+
+        def inverse(payload, reply, seq):
+            if len(payload['messages']) == 2:
+                ci = 'PR ' in payload['messages'][1]['content']
+                reply['choices'][0]['message']['content'] = 'Je ne sais pas.' if ci else '<load:ci-debug>'
+
+        self.j4_endpoint(inverse)
+        wrong = self.j4_launch('j4b', folder='declenchement-inverse')
+        self.assertEqual({'loaded': 12, 'missed_trigger': 18, 'over_trigger': 12}, wrong['trigger'])
+        for arm in ('A', 'B'):
+            self.assertEqual({'loaded': 6, 'missed_trigger': 9, 'over_trigger': 6}, wrong['trigger_by_arm'][arm])
+        rejected = self.command('import', self.destination / 'study.json', '--original',
+                                self.destination / 'execution.json', '--review', self.destination / 'review.json')
+        self.assertEqual('Preuves insuffisantes', rejected['report']['decision']['rule_verdict'])
+
+    def test_j4_lot_usage_exige_plafond_et_references_distincts(self):
+        self.j4_inputs(j4b_cost_cap_usd=None, usage_references={})
+        self.j4_endpoint()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_launch('j4b', error='missing_usage_reference')
+        self.assertFalse(self.destination.exists())
+        self.assertEqual([], self.posts)
+
+    def test_j4_limites_du_lot_usage_et_du_nombre_de_tours(self):
+        self.j4_inputs(j4b_cost_cap_usd=0.01, max_turns=2)
+        self.j4_endpoint()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_launch('j4b', error='global_cost_cap')
+        self.assertEqual(1, len(self.posts))
+        self.assertEqual(0.00012345, json.loads((self.destination / 'result.json').read_bytes())['cost_usd'])
+        self.j4_launch('j4a', error='turn_limit')
+        self.assertEqual(3, len(self.posts))
+        self.assertEqual(2, json.loads((self.destination / 'result.json').read_bytes())['requests'])
+        self.assertFalse((self.destination / 'aa.json').exists())
+
+    def test_j4_un_lot_trop_volumineux_conserve_son_recu_et_s_arrete(self):
+        self.j4_inputs()
+        self.j4_endpoint()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        with patch('evaly_personal.j4_runner.MAX_BYTES', 10_000):
+            self.j4_launch('j4b', error='invalid_size')
+        receipt = json.loads((self.destination / 'result.json').read_bytes())
+        self.assertEqual('stopped', receipt['status'])
+        self.assertEqual(len(self.posts), receipt['requests'])
+        self.assertLess(receipt['trials'], 30)
+        self.assertFalse((self.destination / 'study.json').exists())
+        self.assertEqual(receipt['trials'], len(json.loads((self.destination / 'observations.json').read_bytes())))
+
+    def test_j4_aucune_sortie_reelle_par_la_commande_de_test(self):
+        from evaly_personal import ci_protocol
+
+        draft = self.j4_inputs()
+        self.j4_endpoint()
+        draft.update(synthetic=False, context='frozen-dc02e4c-daff4d0', skills=ci_protocol.SKILLS,
+                     f1_validation_summary=dict(overlaps=0, sound_passed='8/8', negatives_caught='42/42'))
+        draft.pop('draft_sha256')
+        draft['draft_sha256'] = self.digest(draft)
+        pin = json.loads(self.pin.read_bytes())
+        pin.update(draft_sha256=draft['draft_sha256'])
+        self.seal = self.command('freeze-j4', self.j4_private(draft, 'hors-fixture.json'),
+                                 '--binding', self.j4_private(pin, 'autre-pin.json'), '--certificate', self.cert,
+                                 '--output', self.frozen)['protocol_sha256']
+        with patch('evaly_personal.j4_protocol.skills', side_effect=AssertionError('aucune lecture des skills')):
+            self.j4_launch(error='wrong_transport')
+        self.assertFalse(self.destination.exists())
+        self.assertEqual([], self.posts)
+
+    def test_j4_refus_avant_envoi_et_reponses_non_mesurables(self):
+        self.j4_inputs()
+        self.j4_endpoint()
+        self.pin.chmod(0o644)
+        self.command(*self.freeze, error='invalid')
+        self.pin.chmod(0o600)
+        self.seal = '0' * 64
+        with patch.object(self, 'frozen', self.draft):
+            self.j4_launch(folder='brouillon', error='invalid_protocol')
+        pin = json.loads(self.pin.read_bytes())
+        for key, value in (('model_id', 'variante'), ('model_revision', 'révision concurrente'),
+                           ('effort', 'high'), ('provider_only', ['autre'])):
+            with self.subTest(champ=key):
+                alt = self.j4_private({**pin, key: value}, key + '.json')
+                self.command(*self.freeze[:3], alt, *self.freeze[4:-1], self.root / f'gel-{key}.json',
+                             error='binding_mismatch')
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.skills[0].write_text('Ne correspond plus au gel')
+        self.j4_launch(folder='modifie', error='skill_mismatch')
+        self.skills[0].write_text(self.bodies[0])
+        correct = self.seal
+        self.seal = '0' * 64
+        self.j4_launch(folder='empreinte', error='invalid_protocol')
+        self.seal = correct
+        with patch.object(self, 'port', 65536):
+            self.j4_launch(folder='port', error='invalid_count')
+        self.assertEqual([], self.posts)
+        for name, change, reason in (
+                ('sans-prix', lambda r: r['usage'].pop('cost'), 'unknown_cost'),
+                ('prix-booleen', lambda r: r['usage'].update(cost=True), 'unknown_cost'),
+                ('prix-negatif', lambda r: r['usage'].update(cost=-1), 'unknown_cost'),
+                ('prix-texte', lambda r: r['usage'].update(cost='0.00'), 'unknown_cost'),
+                ('depassement', lambda r: r['usage'].update(cost=0.02), 'request_bound_exceeded'),
+                ('modele', lambda r: r.update(model='autre'), 'route_mismatch'),
+                ('fournisseur', lambda r: r.update(provider='autre'), 'route_mismatch'),
+                ('incident', lambda r: r.update(error={'code': 500}), 'invalid_response'),
+                ('troncature', lambda r: r['choices'][0].update(finish_reason='length'), 'invalid_response'),
+                ('route-cachee', lambda r: r.update(openrouter_metadata={'attempts': [{'tag': 'autre'}]}),
+                 'route_mismatch'),
+                ('arguments', lambda r: r['choices'][0]['message']['tool_calls'][0]['function'].update(
+                    arguments='{"number":1,"number":2}'), 'invalid_tool_arguments')):
+            with self.subTest(case=name):
+                self.j4_endpoint(lambda p, r, n: change(r))
+                self.j4_launch(folder=name, error=reason)
+                self.assertEqual(1, len(self.posts))
+                self.assertFalse((self.destination / 'study.json').exists())
+                status = json.loads((self.destination / 'result.json').read_bytes())
+                self.assertEqual('stopped', status['status'])
+                self.assertEqual(reason, status['reason'])
+                self.assertEqual(reason != 'unknown_cost', status['cost_known'])
+                if reason == 'unknown_cost':
+                    self.assertIsNone(status['arms']['A1']['cost_usd'])
+
     def test_qualification_rejouee_et_non_declaree(self):
         # Des compteurs flatteurs, même cohérents entre eux, ne prouvent aucun étalonnage.
         def pretend(b, o, r):
