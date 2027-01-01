@@ -8287,6 +8287,7 @@ class ParcoursPersonnel(unittest.TestCase):
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
         self.posts = []
+        self.j4_wires = wires = []
         requests = self.posts
         answer = self.j4_answer
 
@@ -8295,7 +8296,8 @@ class ParcoursPersonnel(unittest.TestCase):
                 pass
 
             def do_POST(self):
-                payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                wires.append(self.rfile.read(int(self.headers['Content-Length'])))
+                payload = json.loads(wires[-1])
                 requests.append((self.path, payload, 'Authorization' in self.headers))
                 reply = answer(payload, len(requests))
                 if alter:
@@ -8320,8 +8322,9 @@ class ParcoursPersonnel(unittest.TestCase):
         match = re.search(r'PR (\d+)', query)
         seen = [json.loads(m['content']) for m in messages if m['role'] == 'tool']
         tools = payload['tools']
-        initial = any(m.get('content') == self.bodies[0] for m in messages)
-        instructed = any(m.get('content') in self.bodies for m in messages)
+        systems = [m['content'] for m in messages if m['role'] == 'system']
+        initial = any(s.endswith(self.bodies[0]) for s in systems)
+        instructed = any(s.endswith(tuple(self.bodies)) for s in systems)
         initial_tools = tools[-1]['function']['description'].startswith('Lire le journal')
 
         def call(name, **args):
@@ -8484,6 +8487,184 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertEqual(531, len(self.posts))
         for path, state in initial.items():
             self.assertEqual(state, (path.stat().st_mtime_ns, path.read_bytes()))
+
+    def test_j4_blocs_de_raisonnement_inchanges_au_tour_suivant_et_au_rejeu(self):
+        from evaly_personal import j4_evidence
+        self.j4_inputs()
+        details = [dict(type='reasoning.encrypted', data='opaque+/==', index=1),
+                   dict(type='reasoning.text', text='essai fictif\nété', signature='signature-fictive', index=0)]
+
+        def annotate(payload, reply, seq):
+            message = reply['choices'][0]['message']
+            if seq in (1, 2):
+                message['reasoning_details'] = details
+            if seq in (1, 3):
+                message['reasoning'] = 'texte fictif privé'
+
+        self.j4_endpoint(annotate)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_launch()
+        self.assertIn(json.dumps(details, ensure_ascii=False).encode(), self.j4_wires[1])
+        messages = [m for m in self.posts[3][1]['messages'] if m['role'] == 'assistant']
+        self.assertEqual(details, messages[0]['reasoning_details'])
+        self.assertEqual('texte fictif privé', messages[0]['reasoning'])
+        self.assertNotIn('reasoning', messages[1])
+        self.assertNotIn('reasoning_details', messages[2])
+        self.assertNotIn('signature-fictive', json.dumps(self.posts[4]))
+        study, review = [json.loads((self.destination / name).read_bytes()) for name in ('study.json','review.json')]
+        saved = review['j4']['observations'][0]['turns']
+        self.assertEqual(messages, [t['choices'][0]['message'] for t in saved[:3]])
+        self.assertEqual(15, j4_evidence.verify(study, review)['target_errors']['A'])
+        saved[0]['choices'][0]['message']['reasoning_details'].reverse()
+        self.command('import', self.destination / 'study.json', '--original', self.destination / 'execution.json',
+                     '--review', self.j4_private(review, 'inverse.json'), error='invalid_j4_evidence')
+        self.assertEqual(531, len(self.posts))
+
+    def test_j4_fournisseur_selectionne_et_revision_prouvee_par_tour(self):
+        self.j4_inputs()
+
+        def selected(payload, reply, seq):
+            row = dict(provider=reply.pop('provider'), tag='atelier', selected=True)
+            route = dict(endpoints=dict(available=[dict(provider='autre', selected=False), row]))
+            if seq % 3 == 2:
+                row['model'] = reply['model']
+                reply['model'] = 'atelier/choix'
+            elif seq % 3 == 0:
+                route['attempts'] = [dict(model=reply['model'], provider='Atelier')]
+                reply['model'] = 'atelier/choix'
+            reply['openrouter_metadata'] = route
+
+        self.j4_endpoint(selected)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        result = self.j4_launch()
+        self.assertEqual('complete', result['status'])
+        self.assertNotIn('openrouter_metadata', json.dumps(self.posts))
+        actual = self.command('import', self.destination / 'study.json', '--original',
+                              self.destination / 'execution.json', '--review', self.destination / 'review.json')
+        self.assertEqual('Garder', actual['report']['decision']['rule_verdict'])
+        review = json.loads((self.destination / 'review.json').read_bytes())
+        first = review['j4']['observations'][0]['turns']
+        self.assertNotIn('provider', first[0])
+        first[1]['openrouter_metadata']['endpoints']['available'][-1].pop('model')
+        self.command('import', self.destination / 'study.json', '--original', self.destination / 'execution.json',
+                     '--review', self.j4_private(review, 'preuve-perdue.json'), error='aa_inconclusive')
+
+    def test_j4_slug_seul_sur_un_tour_aa_bloque_le_contraste(self):
+        self.j4_inputs()
+
+        def missing(payload, reply, seq):
+            if seq == 2:
+                reply['model'] = 'atelier/choix'
+                reply['openrouter_metadata'] = dict(endpoints=dict(available=[
+                    dict(selected=False, model='atelier/choix-1')]))
+
+        self.j4_endpoint(missing)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        self.j4_launch(error='aa_inconclusive')
+        self.assertEqual(192, len(self.posts))
+        self.assertFalse((self.destination / 'study.json').exists())
+        gate = self.command('aa-check', self.destination / 'aa.json', '--preregistered', self.frozen)
+        self.assertEqual('inconclusive', gate['status'])
+        self.assertIn('model_revision_unconfirmed', gate['issues'])
+        aa = json.loads((self.destination / 'aa.json').read_bytes())
+        self.assertEqual(['model_revision_sha256'], aa['profiles'][0]['observable_fields_missing'])
+        self.assertIsNone(aa['profiles'][0]['requested']['model_revision_sha256'])
+
+    def test_j4_slug_seul_apres_aa_interdit_garder_meme_sur_un_bras_secondaire(self):
+        self.j4_inputs()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        for arm, seq in [('A', 193), ('B', 197), ('C', 200), ('D', 203)]:
+            with self.subTest(bras=arm):
+                self.j4_endpoint(lambda p, r, n: r.update(model='atelier/choix') if n == seq else None)
+                result = self.j4_launch(folder='revision-'+arm)
+                self.assertEqual(144, result['trials'])
+                self.assertEqual([arm], result['unconfirmed_revision_arms'])
+                gate = self.command('aa-check', self.destination / 'aa.json', '--against', self.destination / 'study.json')
+                self.assertEqual('inconclusive', gate['status'])
+                self.assertIn('model_revision_unconfirmed', gate['issues'])
+                actual = self.command('import', self.destination / 'study.json', '--original',
+                                      self.destination / 'execution.json', '--review', self.destination / 'review.json')
+                self.assertEqual('Preuves insuffisantes', actual['report']['decision']['rule_verdict'])
+                self.assertIn('conditions', actual['report']['decision']['reason_codes'])
+                compact = self.root / (arm+'.html')
+                self.command('export', actual['dossier'], '--format', 't3', '--output', compact)
+                self.assertIn('révision du modèle', compact.read_text())
+
+    def test_j4_refus_des_routes_contradictoires(self):
+        self.j4_inputs()
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        for i, meta in enumerate((
+                dict(attempts=[dict(model='autre')]), dict(attempts=[dict(provider='autre')]),
+                dict(attempts=[dict(tag='autre')]), dict(attempt=2),
+                dict(endpoints=dict(available=[dict(selected=True, provider='autre')])),
+                dict(endpoints=dict(available=[dict(selected=True, model='autre')])),
+                dict(endpoints=dict(available=[dict(selected=True, tag='autre')])),
+                dict(endpoints=dict(available=[dict(selected=True, provider='Atelier')]*2)))):
+            with self.subTest(cas=i):
+                self.j4_endpoint(lambda p, r, n: r.update(openrouter_metadata=meta))
+                self.j4_launch(folder=f'route-{i}', error='route_mismatch')
+                self.assertEqual(1, len(self.posts))
+
+    def test_j4_https_destination_fixe_sans_redirection_ni_reflet(self):
+        from evaly_personal import j4_runner
+        from evaly_personal.codec import Refusal
+        from evaly_personal.j4_protocol import ENDPOINT
+
+        marker = 'valeur-fictive-pour-test'
+        post = j4_runner.openrouter_post(marker)
+        with patch.object(j4_runner, 'HTTPSConnection') as connect:
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status, response.length = 200, 2
+            response.read.return_value = b'{}'
+            for other in ('/', ENDPOINT+'?test', '//autre.invalid'+ENDPOINT, 'https://openrouter.ai'+ENDPOINT):
+                with self.assertRaisesRegex(Refusal, '^invalid_endpoint$'):
+                    post(other, b'{}', 5)
+            for timeout in (0, -1, True, float('inf'), 1201):
+                with self.assertRaisesRegex(Refusal, '^invalid_timeout$'):
+                    post(ENDPOINT, b'{}', timeout)
+            with self.assertRaisesRegex(Refusal, '^credential_reflected$'):
+                post(ENDPOINT, json.dumps({'echo': marker}).encode(), 5)
+            connect.assert_not_called()
+            self.assertEqual(b'{}', post(ENDPOINT, b'{}', 5))
+            connect.assert_called_once_with('openrouter.ai', timeout=5)
+            args, kwargs = conn.request.call_args
+            self.assertEqual(('POST', '/api/v1/chat/completions'), args)
+            self.assertEqual(b'{}', kwargs['body'])
+            self.assertEqual('Bearer '+marker, kwargs['headers']['Authorization'])
+            self.assertEqual('enabled', kwargs['headers']['X-OpenRouter-Metadata'])
+            conn.close.assert_called_once()
+            for raw in (marker.encode(), json.dumps({'echo': marker}).encode(),
+                        b'{"echo":"\\u0076aleur-fictive-pour-test"}',
+                        json.dumps({'arguments': '{"echo":"\\u0076aleur-fictive-pour-test"}'}).encode()):
+                response.length = len(raw)
+                response.read.return_value = raw
+                with self.assertRaisesRegex(Refusal, '^credential_reflected$') as failure:
+                    post(ENDPOINT, b'{}', 5)
+                self.assertNotIn(marker, str(failure.exception))
+            response.status = 302
+            with self.assertRaisesRegex(Refusal, '^http_status$'):
+                post(ENDPOINT, b'{}', 5)
+            self.assertEqual(6, conn.request.call_count)
+            response.status = 200
+            response.length = j4_runner.MAX_WIRE + 1
+            with self.assertRaisesRegex(Refusal, '^invalid_response$'):
+                post(ENDPOINT, b'{}', 5)
+            response.length = None
+            response.read.return_value = b'x'*(j4_runner.MAX_WIRE + 1)
+            with self.assertRaisesRegex(Refusal, '^invalid_response$'):
+                post(ENDPOINT, b'{}', 5)
+            for failure_type in (TimeoutError, ConnectionResetError):
+                conn.getresponse.side_effect = failure_type(marker)
+                with self.assertRaisesRegex(Refusal, '^transport_interrupted$') as error:
+                    post(ENDPOINT, b'{}', 5)
+                self.assertNotIn(marker, str(error.exception))
+            self.assertEqual(10, conn.close.call_count)
+            conn.getresponse.side_effect = None
+            response.status, response.length = 200, 8
+            response.read.return_value = b'{}'
+            with self.assertRaisesRegex(Refusal, '^transport_interrupted$'):
+                post(ENDPOINT, b'{}', 5)
 
     def test_j4_aa_inconclusif_interdit_le_premier_envoi_factoriel(self):
         self.j4_inputs()
@@ -8660,7 +8841,18 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertEqual(30, len(study['trials']))
         self.assertEqual(18, sum(r['outcome']['skill_loaded'] for r in study['trials']))
         self.assertEqual(30, sum(len(p['messages']) == 2 for _, p, _ in self.posts))
+        resume = self.posts[1][1]['messages']
+        self.assertEqual(['system', 'user', 'assistant', 'user'], [m['role'] for m in resume])
+        self.assertEqual('<load:ci-debug>', resume[2]['content'])
+        self.assertTrue(resume[0]['content'].endswith(self.bodies[0]))
+        review = json.loads((self.destination / 'review.json').read_bytes())
+        first = review['j4']['observations'][0]['turns'][0]
+        self.assertEqual(self.digest(resume[-1]['content']), first.pop('resume_sha256'))
+        self.command('import', self.destination / 'study.json', '--original', self.destination / 'execution.json',
+                     '--review', self.j4_private(review, 'reprise-absente.json'), error='invalid_j4_evidence')
         for _, body, _ in self.posts:
+            self.assertEqual(['system'], [m['role'] for m in body['messages'] if m['role'] == 'system'])
+            self.assertIn(body['messages'][-1]['role'], ('user', 'tool'))
             if len(body['messages']) == 2:
                 self.assertFalse(any(value in json.dumps(body, ensure_ascii=False) for value in self.bodies))
         self.command('check', self.destination / 'study.json')
