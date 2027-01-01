@@ -18,7 +18,7 @@ jobs:
   tests:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    # Les exécutions vertes durent de 8 à 18 min : un blocage s'arrête bien avant les 6 h par défaut
+    # Les exécutions vertes durent de 4 à 7 min : un blocage s'arrête bien avant les 6 h par défaut
     timeout-minutes: 45
     env:
       # Pile Python de tous les fils sur un arrêt fatal, dans le journal de l'étape
@@ -35,7 +35,8 @@ jobs:
         with:
           version: "0.12.3"
           python-version: "3.14.7"
-          enable-cache: false
+          enable-cache: true
+          cache-dependency-glob: "benchmark/requirements*.lock"
 
       - name: Configurer Node pour la qualification Pi
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -49,15 +50,57 @@ jobs:
       - name: Valider la syntaxe des workflows
         run: ruby -e 'require "yaml"; ARGV.each { |path| YAML.load_file(path) }' .github/workflows/*.yml
 
+      - name: Restaurer le cache pyright
+        id: pyright_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pyright
+          key: npm-pyright-${{ runner.os }}-${{ runner.arch }}-node26.8.2-1.1.414
+
+      - name: Installer pyright
+        if: steps.pyright_cache.outputs.cache-hit != 'true'
+        run: npm install --prefix "$RUNNER_TEMP/pyright" --ignore-scripts --no-audit --no-fund --save-exact pyright@1.1.414
+
       - name: Vérifier statiquement Python et JavaScript
         run: |
-          npm install --prefix "$RUNNER_TEMP/pyright" --ignore-scripts --no-audit --no-fund --save-exact pyright@1.1.414
-          "$RUNNER_TEMP/pyright/node_modules/.bin/pyright" --project pyrightconfig.json
-          uvx --from ruff==0.16.3 ruff check --no-cache --select F benchmark benchmark_web evaly_personal
-          node --check benchmark_web/privacy.js
-          node --check tests/privacy_browser.test.cjs
+          log_dir=$(mktemp -d)
+          pids=()
+          titles=()
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=("$!")
+          }
+
+          start "pyright" "$RUNNER_TEMP/pyright/node_modules/.bin/pyright" --project pyrightconfig.json
+          start "ruff" uvx --from ruff==0.16.3 ruff check --no-cache --select F benchmark benchmark_web evaly_personal
+          start "node --check privacy.js" node --check benchmark_web/privacy.js
+          start "node --check privacy_browser.test.cjs" node --check tests/privacy_browser.test.cjs
+
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Restaurer le cache Pi
+        id: pi_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/benchmark-pi
+          key: npm-pi-${{ runner.os }}-${{ runner.arch }}-node26.8.2-${{ env.BENCHMARK_PI_VERSION }}
 
       - name: Installer Pi pour les réponses fictives
+        if: steps.pi_cache.outputs.cache-hit != 'true'
         run: |
           npm install --prefix "$RUNNER_TEMP/benchmark-pi" --ignore-scripts --no-audit --no-fund --save-exact \
             "@earendil-works/pi-coding-agent@$BENCHMARK_PI_VERSION" \
@@ -81,11 +124,31 @@ jobs:
       - name: Vérifier la version cryptographique du runtime Linux
         run: uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -m unittest tests.test_provider_crypto tests.test_privacy
 
-      - name: Vérifier les archives dans Chromium
+      - name: Restaurer le cache Playwright
+        id: playwright_npm_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/privacy-browser
+          key: npm-playwright-${{ runner.os }}-${{ runner.arch }}-node26.8.2-1.61.0
+
+      - name: Installer Playwright
+        if: steps.playwright_npm_cache.outputs.cache-hit != 'true'
+        run: npm install --prefix "$RUNNER_TEMP/privacy-browser" --ignore-scripts --no-audit --no-fund --save-exact playwright@1.61.0
+
+      - name: Restaurer le cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-1.61.0
+
+      - name: Installer Chromium headless shell
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
         run: |
-          npm install --prefix "$RUNNER_TEMP/privacy-browser" --ignore-scripts --no-audit --no-fund --save-exact playwright@1.61.0
-          "$RUNNER_TEMP/privacy-browser/node_modules/.bin/playwright" install chromium
-          PLAYWRIGHT_MODULE="$RUNNER_TEMP/privacy-browser/node_modules/playwright/index.js" node --test tests/privacy_browser.test.cjs
+          "$RUNNER_TEMP/privacy-browser/node_modules/.bin/playwright" install --only-shell chromium
+
+      - name: Vérifier les archives dans Chromium
+        run: PLAYWRIGHT_MODULE="$RUNNER_TEMP/privacy-browser/node_modules/playwright/index.js" node --test tests/privacy_browser.test.cjs
 
       - name: Construire le runtime du commit vérifié
         env:
