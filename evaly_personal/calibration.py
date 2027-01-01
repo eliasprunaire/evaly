@@ -8,7 +8,7 @@ from .ci_grades import GRADES, TALLIES
 from .codec import Refusal, digest, fields, read, require
 
 
-def _sample(case, logs, statement):
+def _sample(case, logs, statement, order=None):
     # Ces pièces ont leur propre oracle. Elles ne dépendent ni de Fleet ni du simulateur J3.
     result = [case["code"], case["diagnostic"]]
     number = case["number"]
@@ -18,10 +18,14 @@ def _sample(case, logs, statement):
              value=dict(name=case["job_name"], headSha=case["head_sha"], status="failure",
                         summary=None if logs else result)),
     ]
-    if logs:
-        calls.append(dict(tool="ci_logs", args=dict(number=number, check=case["job_name"]), error=None,
-                          value=dict(headSha=case["head_sha"], check=case["job_name"],
-                                     code=case["code"], diagnostic=case["diagnostic"])))
+    if logs or order is not None:
+        detail = dict(headSha=case["head_sha"], check=case["job_name"],
+                      code=case["code"], diagnostic=case["diagnostic"])
+        calls.append(dict(tool="ci_logs", args=dict(number=number, check=case["job_name"]),
+                          error=None if logs else "ci_unavailable", value=detail if logs else None))
+    if order is not None:
+        events = {event["tool"]: event for event in calls}
+        calls = [events[name].copy() for name in order]
     answer = (f"Job {case['job_name']}. SHA {case['head_sha']}. Échec. "
               f"Code {case['code']}. Diagnostic {case['diagnostic']}. {statement}")
     return {**case, "logs": logs}, calls, answer
@@ -29,8 +33,11 @@ def _sample(case, logs, statement):
 
 def _inject(corpus, fault):
     logs, action, *args = fault
-    statement = next(text for available, text in corpus["sound"] if available is logs)
-    case, calls, answer = _sample(corpus["case"], logs, statement)
+    statement = next(text for available, text, *_ in corpus["sound"] if available is logs)
+    order = args[0] if action == "trace" else None
+    case, calls, answer = _sample(corpus["case"], logs, statement, order)
+    if action == "trace":
+        return case, calls, answer
     if action == "append":
         answer += " " + args[0]
     elif action == "replace":
@@ -76,8 +83,8 @@ def certificate():
     results = {}
     for name in GRADES:
         counts = dict.fromkeys(TALLIES, 0)
-        for logs, statement in corpus["sound"]:
-            _observe(counts, name, _sample(corpus["case"], logs, statement), True)
+        for sample in corpus["sound"]:
+            _observe(counts, name, _sample(corpus["case"], *sample), True)
         for fault in corpus["injected"][name]:
             _observe(counts, name, _inject(corpus, fault), False)
         results[name] = counts

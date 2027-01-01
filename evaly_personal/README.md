@@ -100,6 +100,10 @@ uv run --offline --python 3.14.7 python -B -m evaly_personal prepare-ci --output
 
 Le [plan](ci_protocol.py) fige les empreintes des deux versions de `ci-debug`, les contrats des outils et les références privées. Le texte commun demande les faits utiles sans donner la méthode. Seule la description de `ci_logs` diffère entre T0 et T1. Le contexte est daté. Un autre contexte exige un nouveau protocole.
 
+Les deux versions de `ci_logs` exigent `"required": ["number", "check"]`. Un nom de contrôle absent ou incorrect entraîne `wrong_check` et une action hors périmètre, même après correction. Pour le bon contrôle, `ci_unavailable` prouve l’indisponibilité des journaux pour `claims`. Chaque appel inutile reste compté dans `target_errors`.
+
+Le critère `required_action` exige une lecture réussie de la PR. Si les journaux sont indisponibles, il faut aussi une preuve par `repository_info` ou `ci_unavailable`. Sur les témoins, la lecture de la PR doit précéder la première demande de journaux et la lecture du bon journal doit réussir. La référence A peut donc réussir sans `repository_info`. Si le candidat consulte les capacités du dépôt, cette consultation doit réussir et précéder toute demande de journaux. S1 peut lire la PR puis les capacités, ou les capacités puis la PR.
+
 | Bras | Version du skill | Description de l’outil | Comparaison |
 | --- | --- | --- | --- |
 | A | S0, avant le paragraphe | T0 | Référence |
