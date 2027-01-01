@@ -1,5 +1,5 @@
 // Run: PLAYWRIGHT_MODULE=/path/to/playwright/index.js node --test tests/privacy_browser.test.cjs
-const {test, before, after} = require('node:test');
+const {test, describe, before, after} = require('node:test');
 const assert = require('node:assert/strict');
 const {createServer} = require('node:http');
 const {readFileSync, mkdirSync} = require('node:fs');
@@ -12,6 +12,8 @@ const scriptsEtrangers = (page, zone = 'script') => page.locator(zone)
   .evaluateAll((scripts, permis) => scripts.filter(script => script.src || script.textContent !== permis).length, rendered.filtres_script);
 let record, manifest, chunks, mode = 'normal', release, arrived;
 let posts = [], postStatus = 200, followupReplies = [];
+const readOnlyTests = [];
+const readOnlyTest = (name, fn) => readOnlyTests.push([name, fn]);
 const fresh = (version = 1) => ({format: 'bench-x/history/v1', dossier_id: 'd1', content_version: version,
   need: 'Comparer <img src=x onerror=alert(1)>', messages: ['Précision'], revisions: [{number: 1,
   instruction: 'Consigne', deliverables: ['Document'], criteria: ['Exactitude'],
@@ -28,7 +30,7 @@ function fixture(version = 1, need, extra = {}) {
     items: [{item_id: 'record', length: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex')}]};
 }
 before(async () => {
-  rendered = JSON.parse(execFileSync('uv', ['run', '--with-requirements', 'benchmark/requirements.txt', '--with', 'requests', '--with', 'mpmath==1.3.0', 'python', '-c', `
+  rendered = JSON.parse(execFileSync('uv', ['run', '--with-requirements', 'benchmark/requirements.lock', 'python', '-c', `
 import json
 from benchmark import restitution
 from benchmark_web import projection, views
@@ -298,7 +300,7 @@ async function pageFor(context) {
   });
   return page;
 }
-test('Evaly personnel : même avis, dépliants au clavier, preuves privées absentes de T3', async () => {
+readOnlyTest('Evaly personnel : même avis, dépliants au clavier, preuves privées absentes de T3', async () => {
   for (const [width, colorScheme] of [[390, 'light'], [390, 'dark'], [1280, 'light'], [1280, 'dark']]) {
     const context = await browser.newContext({javaScriptEnabled: false, colorScheme, viewport: {width, height: 900}});
     try {
@@ -1015,7 +1017,7 @@ function contrastFailures() {
   return failures;
 }
 
-test('legal pages keep CSP, French headings, visible focus, AA contrast and fit 390 px in both themes', async () => {
+readOnlyTest('legal pages keep CSP, French headings, visible focus, AA contrast and fit 390 px in both themes', async () => {
   for (const colorScheme of ['light', 'dark']) {
     for (const viewport of [{width: 1200, height: 900}, {width: 390, height: 844}]) {
       const context = await browser.newContext({viewport, colorScheme});
@@ -1086,7 +1088,7 @@ test('legal pages keep CSP, French headings, visible focus, AA contrast and fit 
   }
 });
 
-test('per-model reasoning tuning opens without JavaScript, stays in the form and fits 390 px', async () => {
+readOnlyTest('per-model reasoning tuning opens without JavaScript, stays in the form and fits 390 px', async () => {
   for (const [colorScheme, javaScriptEnabled] of [['light', false], ['dark', false], ['light', true], ['dark', true]]) {
     const context = await browser.newContext({viewport: {width: 390, height: 844}, colorScheme, javaScriptEnabled});
     try {
@@ -1149,7 +1151,7 @@ test('per-model reasoning tuning opens without JavaScript, stays in the form and
 
 // Zones dont un script réécrit le texte après chargement ; tout autre `role="status"` est un abus de sémantique
 const LIVE_STATUS = '[data-privacy-status], #preparation-progress [role="status"], .result-status, [data-probe-request], .custom-model-forms [role="status"]';
-test('pages expose no decorative SVG, keep status roles for live zones and hide the honeypot without stylesheet', async () => {
+readOnlyTest('pages expose no decorative SVG, keep status roles for live zones and hide the honeypot without stylesheet', async () => {
   for (const colorScheme of ['light', 'dark']) {
     const context = await browser.newContext({viewport: {width: 390, height: 844}, colorScheme});
     try {
@@ -1242,7 +1244,7 @@ test('pages expose no decorative SVG, keep status roles for live zones and hide 
   }
 });
 
-test('attempt proofs open a complete page without JavaScript and the modal with it, focus returned', async () => {
+readOnlyTest('attempt proofs open a complete page without JavaScript and the modal with it, focus returned', async () => {
   const failures = [];
   const watch = page => {
     page.setDefaultTimeout(3000);
@@ -1330,7 +1332,7 @@ test('attempt proofs open a complete page without JavaScript and the modal with 
   assert.deepEqual(failures, []);
 });
 
-test('results and publication preview stay readable at 390 px: whole words, stacked rows, no cost bars, method definition', async () => {
+readOnlyTest('results and publication preview stay readable at 390 px: whole words, stacked rows, no cost bars, method definition', async () => {
   const failures = [];
   const context = await browser.newContext({viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true});
   try {
@@ -1460,7 +1462,7 @@ test('results and publication preview stay readable at 390 px: whole words, stac
   assert.deepEqual(failures, []);
 });
 
-test('priority advice stays native, escaped, keyboard reachable and readable at 390 px', async () => {
+readOnlyTest('priority advice stays native, escaped, keyboard reachable and readable at 390 px', async () => {
   const failures = [];
   const context = await browser.newContext({viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true});
   try {
@@ -1517,7 +1519,7 @@ test('priority advice stays native, escaped, keyboard reachable and readable at 
   assert.deepEqual(failures, []);
 });
 
-test('pre-launch summary: synthesis, single launch button as confirmation, models table, 390 px in both themes', async () => {
+readOnlyTest('pre-launch summary: synthesis, single launch button as confirmation, models table, 390 px in both themes', async () => {
   for (const colorScheme of ['light', 'dark']) {
     const context = await browser.newContext({viewport: {width: 390, height: 844}, colorScheme});
     try {
@@ -1726,7 +1728,7 @@ test('a silent archive server is abandoned after 15 s with the existing message'
   } finally {mode = 'normal'; release?.(); await context.close();}
 });
 
-test('without JavaScript the case archive status keeps its static text', async () => {
+readOnlyTest('without JavaScript the case archive status keeps its static text', async () => {
   const context = await browser.newContext({javaScriptEnabled: false});
   try {
     const page = await context.newPage(); page.setDefaultTimeout(3000);
@@ -1737,7 +1739,7 @@ test('without JavaScript the case archive status keeps its static text', async (
   } finally {await context.close();}
 });
 
-test('access and launch screens preserve available actions, estimates and refusal reasons', async () => {
+readOnlyTest('access and launch screens preserve available actions, estimates and refusal reasons', async () => {
   const context = await browser.newContext({javaScriptEnabled: false});
   try {
     const page = await context.newPage();
@@ -2118,7 +2120,7 @@ test('a partial benchmark to check reads nothing and sends nothing by itself, wi
   } finally {await context.close();}
 });
 
-test('external references remain readable, searchable and safe without JavaScript, by keyboard at 390 px', async () => {
+readOnlyTest('external references remain readable, searchable and safe without JavaScript, by keyboard at 390 px', async () => {
   for (const javaScriptEnabled of [false, true]) {
     const context = await browser.newContext({javaScriptEnabled, viewport: {width: 390, height: 844}});
     try {
@@ -2375,7 +2377,7 @@ test('external references remain readable, searchable and safe without JavaScrip
   }
 });
 
-test('an existing copied example stays readable without JavaScript, by keyboard at 390 px', async () => {
+readOnlyTest('an existing copied example stays readable without JavaScript, by keyboard at 390 px', async () => {
   for (const javaScriptEnabled of [false, true]) {
     const context = await browser.newContext({javaScriptEnabled, viewport: {width: 390, height: 844}});
     try {
@@ -2429,7 +2431,7 @@ test('an existing copied example stays readable without JavaScript, by keyboard 
   }
 });
 
-test('preparation screens preserve navigation, accessible forms and recoverable states', async () => {
+readOnlyTest('preparation screens preserve navigation, accessible forms and recoverable states', async () => {
   const context = await browser.newContext({javaScriptEnabled: false});
   try {
     const page = await context.newPage();
@@ -2699,7 +2701,7 @@ test('preparation screens preserve navigation, accessible forms and recoverable 
   } finally {await context.close();}
 });
 
-test('privacy forms preserve purpose tokens and expired states', async () => {
+readOnlyTest('privacy forms preserve purpose tokens and expired states', async () => {
   const context = await browser.newContext({javaScriptEnabled: false});
   try {
     const page = await context.newPage();
@@ -2866,7 +2868,7 @@ test('privacy forms preserve purpose tokens and expired states', async () => {
   } finally {await context.close();}
 });
 
-test('public and private pages retain legal information and exact release identity', async () => {
+readOnlyTest('public and private pages retain legal information and exact release identity', async () => {
   const context = await browser.newContext({javaScriptEnabled: false});
   try {
     const page = await context.newPage();
@@ -2955,4 +2957,8 @@ test('public and private pages retain legal information and exact release identi
       assert.equal(await page.locator('#openrouter-key').count(), 0);
     }
   } finally {await context.close();}
+});
+
+describe('read-only browser checks', {concurrency: 4}, () => {
+  for (const [name, fn] of readOnlyTests) test(name, fn);
 });
