@@ -15,13 +15,11 @@ permissions:
   contents: read
 
 jobs:
-  tests:
+  static-and-build:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    # Les exécutions vertes durent de 8 à 18 min : un blocage s'arrête bien avant les 6 h par défaut
-    timeout-minutes: 45
+    timeout-minutes: 15
     env:
-      # Pile Python de tous les fils sur un arrêt fatal, dans le journal de l'étape
       PYTHONFAULTHANDLER: "1"
     steps:
       - name: Récupérer le dépôt
@@ -35,57 +33,59 @@ jobs:
         with:
           version: "0.12.3"
           python-version: "3.14.7"
-          enable-cache: false
+          enable-cache: true
+          cache-dependency-glob: "benchmark/requirements*.lock"
 
-      - name: Configurer Node pour la qualification Pi
+      - name: Configurer Node pour pyright et syntaxe JS
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "26.8.2"
           package-manager-cache: false
 
-      - name: Lire la version Pi du produit
-        run: echo "BENCHMARK_PI_VERSION=$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c 'from benchmark.transports.pi import VERSION; print(VERSION)')" >> "$GITHUB_ENV"
-
       - name: Valider la syntaxe des workflows
         run: ruby -e 'require "yaml"; ARGV.each { |path| YAML.load_file(path) }' .github/workflows/*.yml
 
+      - name: Restaurer le cache pyright
+        id: pyright_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pyright
+          key: npm-pyright-${{ runner.os }}-${{ runner.arch }}-node26.8.2-1.1.414
+
+      - name: Installer pyright
+        if: steps.pyright_cache.outputs.cache-hit != 'true'
+        run: npm install --prefix "$RUNNER_TEMP/pyright" --ignore-scripts --no-audit --no-fund --save-exact pyright@1.1.414
+
       - name: Vérifier statiquement Python et JavaScript
         run: |
-          npm install --prefix "$RUNNER_TEMP/pyright" --ignore-scripts --no-audit --no-fund --save-exact pyright@1.1.414
-          "$RUNNER_TEMP/pyright/node_modules/.bin/pyright" --project pyrightconfig.json
-          uvx --from ruff==0.16.3 ruff check --no-cache --select F benchmark benchmark_web evaly_personal
-          node --check benchmark_web/privacy.js
-          node --check tests/privacy_browser.test.cjs
+          log_dir=$(mktemp -d)
+          pids=()
+          titles=()
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=("$!")
+          }
 
-      - name: Installer Pi pour les réponses fictives
-        run: |
-          npm install --prefix "$RUNNER_TEMP/benchmark-pi" --ignore-scripts --no-audit --no-fund --save-exact \
-            "@earendil-works/pi-coding-agent@$BENCHMARK_PI_VERSION" \
-            "@earendil-works/pi-agent-core@$BENCHMARK_PI_VERSION" \
-            "@earendil-works/pi-ai@$BENCHMARK_PI_VERSION"
+          start "pyright" "$RUNNER_TEMP/pyright/node_modules/.bin/pyright" --project pyrightconfig.json
+          start "ruff" uvx --from ruff==0.16.3 ruff check --no-cache --select F benchmark benchmark_web evaly_personal
+          start "node --check privacy.js" node --check benchmark_web/privacy.js
+          start "node --check privacy_browser.test.cjs" node --check tests/privacy_browser.test.cjs
 
-      - name: Vérifier le harnais Linux sans appel modèle
-        env:
-          BENCHMARK_TEST_PI_PACKAGE: ${{ runner.temp }}/benchmark-pi/node_modules/@earendil-works/pi-coding-agent
-        run: |
-          uv run --with-requirements benchmark/requirements.txt --python 3.14.7 python -m benchmark.runtime inspect-pi \
-            --pi-package "$BENCHMARK_TEST_PI_PACKAGE" --node "$(command -v node)"
-          uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -m unittest -v tests.test_private_comparison
-
-      - name: Exécuter les tests
-        env:
-          BENCHMARK_TEST_CI_SPLIT: "1"
-          BENCHMARK_TEST_PI_PACKAGE: ${{ runner.temp }}/benchmark-pi/node_modules/@earendil-works/pi-coding-agent
-        run: uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python tools/run_tests.py
-
-      - name: Vérifier la version cryptographique du runtime Linux
-        run: uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -m unittest tests.test_provider_crypto tests.test_privacy
-
-      - name: Vérifier les archives dans Chromium
-        run: |
-          npm install --prefix "$RUNNER_TEMP/privacy-browser" --ignore-scripts --no-audit --no-fund --save-exact playwright@1.61.0
-          "$RUNNER_TEMP/privacy-browser/node_modules/.bin/playwright" install chromium
-          PLAYWRIGHT_MODULE="$RUNNER_TEMP/privacy-browser/node_modules/playwright/index.js" node --test tests/privacy_browser.test.cjs
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
       - name: Construire le runtime du commit vérifié
         env:
@@ -96,6 +96,195 @@ jobs:
           cmp "$RUNNER_TEMP/benchmark-runtime.tar.gz" "$RUNNER_TEMP/benchmark-runtime-repeat.tar.gz"
           test "$(sha256sum "$RUNNER_TEMP/benchmark-runtime.tar.gz" | cut -d' ' -f1)" = "$(uv run --with-requirements benchmark/requirements-runtime.lock --python 3.14.7 python -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifact_sha256"])' "$RUNNER_TEMP/build-receipt.json")"
           uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python tools/release.py --head "$SOURCE_SHA" --base "${{ github.event.pull_request.base.sha }}" > "$RUNNER_TEMP/release-decision.json"
+
+  pi-and-crypto:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONFAULTHANDLER: "1"
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurer uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.3"
+          python-version: "3.14.7"
+          enable-cache: true
+          cache-dependency-glob: "benchmark/requirements*.lock"
+
+      - name: Configurer Node pour la qualification Pi
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "26.8.2"
+          package-manager-cache: false
+
+      - name: Préparer un répertoire temporaire en mémoire pour les tests
+        run: install -d -m 700 /dev/shm/evaly-tmp
+
+      - name: Lire la version Pi du produit
+        run: echo "BENCHMARK_PI_VERSION=$(uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -c 'from benchmark.transports.pi import VERSION; print(VERSION)')" >> "$GITHUB_ENV"
+
+      - name: Restaurer le cache Pi
+        id: pi_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/benchmark-pi
+          key: npm-pi-${{ runner.os }}-${{ runner.arch }}-node26.8.2-${{ env.BENCHMARK_PI_VERSION }}
+
+      - name: Installer Pi pour les réponses fictives
+        if: steps.pi_cache.outputs.cache-hit != 'true'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/benchmark-pi" --ignore-scripts --no-audit --no-fund --save-exact \
+            "@earendil-works/pi-coding-agent@$BENCHMARK_PI_VERSION" \
+            "@earendil-works/pi-agent-core@$BENCHMARK_PI_VERSION" \
+            "@earendil-works/pi-ai@$BENCHMARK_PI_VERSION"
+
+      - name: Vérifier le harnais Linux sans appel modèle
+        env:
+          BENCHMARK_TEST_PI_PACKAGE: ${{ runner.temp }}/benchmark-pi/node_modules/@earendil-works/pi-coding-agent
+          TMPDIR: /dev/shm/evaly-tmp
+        run: |
+          uv run --with-requirements benchmark/requirements.txt --python 3.14.7 python -m benchmark.runtime inspect-pi \
+            --pi-package "$BENCHMARK_TEST_PI_PACKAGE" --node "$(command -v node)"
+          uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -m unittest -v tests.test_private_comparison tests.test_official_transport tests.test_outgoing
+
+      - name: Vérifier la version cryptographique du runtime Linux
+        env:
+          TMPDIR: /dev/shm/evaly-tmp
+        run: uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -m unittest tests.test_provider_crypto tests.test_privacy
+
+  browser:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONFAULTHANDLER: "1"
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurer uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.3"
+          python-version: "3.14.7"
+          enable-cache: true
+          cache-dependency-glob: "benchmark/requirements*.lock"
+
+      - name: Configurer Node pour Chromium
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "26.8.2"
+          package-manager-cache: false
+
+      - name: Restaurer le cache Playwright
+        id: playwright_npm_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/privacy-browser
+          key: npm-playwright-${{ runner.os }}-${{ runner.arch }}-node26.8.2-1.61.0
+
+      - name: Installer Playwright
+        if: steps.playwright_npm_cache.outputs.cache-hit != 'true'
+        run: npm install --prefix "$RUNNER_TEMP/privacy-browser" --ignore-scripts --no-audit --no-fund --save-exact playwright@1.61.0
+
+      - name: Restaurer le cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-1.61.0
+
+      - name: Installer Chromium headless shell
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
+        run: |
+          "$RUNNER_TEMP/privacy-browser/node_modules/.bin/playwright" install --only-shell chromium
+
+      - name: Vérifier les archives dans Chromium
+        run: PLAYWRIGHT_MODULE="$RUNNER_TEMP/privacy-browser/node_modules/playwright/index.js" node --test tests/privacy_browser.test.cjs
+
+  service-processes:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONFAULTHANDLER: "1"
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurer uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.3"
+          python-version: "3.14.7"
+          enable-cache: true
+          cache-dependency-glob: "benchmark/requirements*.lock"
+
+      - name: Préparer un répertoire temporaire en mémoire pour les tests
+        run: install -d -m 700 /dev/shm/evaly-tmp
+
+      - name: Exécuter les tests de processus de service isolés
+        env:
+          BENCHMARK_TEST_CI_SPLIT: "1"
+          TMPDIR: /dev/shm/evaly-tmp
+        run: uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python tools/run_tests.py --serial-mode serial --fail-on-skip
+
+  python-tests:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      PYTHONFAULTHANDLER: "1"
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configurer uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.3"
+          python-version: "3.14.7"
+          enable-cache: true
+          cache-dependency-glob: "benchmark/requirements*.lock"
+
+      - name: Préparer un répertoire temporaire en mémoire pour les tests
+        run: install -d -m 700 /dev/shm/evaly-tmp
+
+      - name: Exécuter les tests Python (shard ${{ matrix.shard }}/4)
+        env:
+          BENCHMARK_TEST_CI_SPLIT: "1"
+          TMPDIR: /dev/shm/evaly-tmp
+        run: uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python tools/run_tests.py --serial-mode parallel --exclude tests/test_official_transport.py --exclude tests/test_outgoing.py --fail-on-skip --shard ${{ matrix.shard }}/4
+
+  tests:
+    if: ${{ always() && github.event_name != 'schedule' }}
+    needs: [static-and-build, pi-and-crypto, browser, service-processes, python-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Exiger le succès de tous les jobs CI
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(to_entries[]; .value.result == "success")' > /dev/null
 
   pi-version:
     if: github.event_name == 'schedule'
