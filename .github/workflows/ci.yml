@@ -49,6 +49,9 @@ jobs:
       - name: Valider la syntaxe des workflows
         run: ruby -e 'require "yaml"; ARGV.each { |path| YAML.load_file(path) }' .github/workflows/*.yml
 
+      - name: Préparer un répertoire temporaire en mémoire pour les tests
+        run: install -d -m 700 /dev/shm/evaly-tmp
+
       - name: Vérifier statiquement Python et JavaScript
         run: |
           npm install --prefix "$RUNNER_TEMP/pyright" --ignore-scripts --no-audit --no-fund --save-exact pyright@1.1.414
@@ -67,6 +70,7 @@ jobs:
       - name: Vérifier le harnais Linux sans appel modèle
         env:
           BENCHMARK_TEST_PI_PACKAGE: ${{ runner.temp }}/benchmark-pi/node_modules/@earendil-works/pi-coding-agent
+          TMPDIR: /dev/shm/evaly-tmp
         run: |
           uv run --with-requirements benchmark/requirements.txt --python 3.14.7 python -m benchmark.runtime inspect-pi \
             --pi-package "$BENCHMARK_TEST_PI_PACKAGE" --node "$(command -v node)"
@@ -76,9 +80,12 @@ jobs:
         env:
           BENCHMARK_TEST_CI_SPLIT: "1"
           BENCHMARK_TEST_PI_PACKAGE: ${{ runner.temp }}/benchmark-pi/node_modules/@earendil-works/pi-coding-agent
+          TMPDIR: /dev/shm/evaly-tmp
         run: uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python tools/run_tests.py
 
       - name: Vérifier la version cryptographique du runtime Linux
+        env:
+          TMPDIR: /dev/shm/evaly-tmp
         run: uv run --with-requirements benchmark/requirements.lock --python 3.14.7 python -m unittest tests.test_provider_crypto tests.test_privacy
 
       - name: Vérifier les archives dans Chromium
