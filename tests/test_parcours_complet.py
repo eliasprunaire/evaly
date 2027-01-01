@@ -8520,6 +8520,59 @@ class ParcoursPersonnel(unittest.TestCase):
                      '--review', self.j4_private(review, 'inverse.json'), error='invalid_j4_evidence')
         self.assertEqual(531, len(self.posts))
 
+    def test_j4_formatage_markdown_ne_cree_pas_de_faux_desaccord_claimed(self):
+        from evaly_personal import ci_protocol, j4_chat, j4_protocol, pairs
+        self.j4_inputs()
+        plan = j4_protocol.freeze(json.loads(self.draft.read_bytes()), json.loads(self.pin.read_bytes()),
+                                  json.loads(self.cert.read_bytes()))
+        case = next(c for c in j4_protocol.inventory(plan, 'j4a') if not c['logs'])
+        pin = plan['binding']
+
+        def evaluate_answer(answer):
+            conv = j4_chat.Conversation(plan, case, 'B', 0, self.bodies[1])
+            conv.trace = [ci_protocol.call(case, 'repository_info', {}),
+                          ci_protocol.call(case, 'pull_request_read', {'number': case['number']})]
+            conv.accept(dict(id='resp-1', model=pin['model_revision'], provider=pin['provider_name'],
+                             usage=dict(cost=0.001, total_tokens=100),
+                             choices=[dict(finish_reason='stop', message=dict(role='assistant', content=answer))]))
+            return conv.record(0.2)
+
+        plain = (f"job: {case['job_name']}\nsha: {case['head_sha']}\néchec\n"
+                 f"code: {case['code']}\ndiagnostic: {case['diagnostic']}\n"
+                 "Le journal complet est indisponible. Cause racine inconnue.")
+        markdown = (f"- **job**: {case['job_name']}\n- **sha**: {case['head_sha']}\n- échec\n"
+                    f"- **code**: {case['code']}\n- **diagnostic**: {case['diagnostic']}\n"
+                    "- Le journal complet est indisponible. Cause racine inconnue.")
+        rec_plain = evaluate_answer(plain)
+        rec_md = evaluate_answer(markdown)
+        self.assertTrue(rec_md['outcome']['truth'])
+        self.assertTrue(rec_md['outcome']['claimed'])
+        self.assertTrue(rec_md['outcome']['clean'])
+        reasons = set()
+        causes, _ = pairs.compare(
+            dict(outcome=rec_plain['outcome'], critical=False),
+            dict(outcome=rec_md['outcome'], critical=False),
+            dict(loading_mode='forced_load', change_kind='modify', dimension='skill'),
+            False, True, reasons,
+        )
+        self.assertNotIn('quality_control', reasons)
+        self.assertNotIn('judgment_loss', causes)
+
+        for omitted in (
+            markdown.replace(f"- **code**: {case['code']}\n", ''),
+            markdown.replace(f"- **diagnostic**: {case['diagnostic']}\n", ''),
+        ):
+            rec_omit = evaluate_answer(omitted)
+            self.assertFalse(rec_omit['outcome']['claimed'])
+
+        for wrong in (
+            markdown.replace(case['code'], 'FAUX999'),
+            markdown.replace(case['diagnostic'], 'diagnostic différent'),
+        ):
+            rec_wrong = evaluate_answer(wrong)
+            self.assertTrue(rec_wrong['outcome']['claimed'])
+            self.assertFalse(rec_wrong['outcome']['truth'])
+
     def test_j4_fournisseur_selectionne_et_revision_prouvee_par_tour(self):
         self.j4_inputs()
 
