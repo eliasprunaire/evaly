@@ -2,13 +2,16 @@
 
 from collections import Counter
 from hashlib import sha256
+from pathlib import Path
 import re
 
 from . import calibration, ci_protocol as ci, private
 from .codec import (amount, boolean, count, digest, fields, fingerprint, ident, require,
                     sequence, timestamp, unique, utc, without)
 
-SCHEMA = "evaly/j4-frozen/v1"
+SCHEMA = "evaly/j4-frozen/v2"
+EVALUATOR_MODULES = ("ci_evidence.py", "ci_protocol.py", "j4_budget.py", "j4_chat.py",
+                     "j4_evidence.py", "j4_protocol.py", "j4_runner.py")
 LOOPBACK = "j4-loopback-v1"
 PROVIDER = "j4-openrouter-v1"
 ENDPOINT = "/api/v1/chat/completions"
@@ -144,17 +147,24 @@ def _pin(draft, binding):
     unique([c["head_sha"] for c in draft["cases_j4a"] + list(refs.values())])
 
 
+def evaluator_sha256():
+    return digest({name: sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                   for name in EVALUATOR_MODULES})
+
+
 def freeze(draft, binding, certificate):
     validate_draft(draft, certificate)
     _pin(draft, binding)
-    plan = dict(schema=SCHEMA, draft=draft, binding=binding, frozen_at=timestamp(),
+    plan = dict(schema=SCHEMA, draft=draft, binding=binding, evaluator_sha256=evaluator_sha256(), frozen_at=timestamp(),
                 activated=False, authorizes_execution=False)
     return {**plan, "protocol_sha256": digest(plan)}
 
 
 def validate(plan, expected=None):
     require(type(plan) is dict and plan.get("schema") == SCHEMA, "invalid_protocol")
-    fields(plan, "schema draft binding frozen_at activated authorizes_execution protocol_sha256")
+    fields(plan, "schema draft binding evaluator_sha256 frozen_at activated authorizes_execution protocol_sha256")
+    fingerprint(plan["evaluator_sha256"])
+    require(plan["evaluator_sha256"] == evaluator_sha256(), "evaluator_mismatch")
     require(plan["protocol_sha256"] == digest(without(plan, "protocol_sha256"))
             and (expected is None or expected == plan["protocol_sha256"])
             and plan["activated"] is False and plan["authorizes_execution"] is False, "invalid_protocol")

@@ -100,8 +100,8 @@ def run(args):
         from . import j4_protocol, private
         plan = j4_protocol.freeze(private.read(args.file), private.read(args.binding), private.read(args.certificate))
         _write(args.output, canonical(plan))
-        return dict(protocol_sha256=plan["protocol_sha256"], synthetic=plan["draft"]["synthetic"],
-                    authorizes_execution=False)
+        return dict(protocol_sha256=plan["protocol_sha256"], evaluator_sha256=plan["evaluator_sha256"],
+                    synthetic=plan["draft"]["synthetic"], authorizes_execution=False)
     if action == "run-j4":
         from . import j4_runner
         return j4_runner.loopback(args)
