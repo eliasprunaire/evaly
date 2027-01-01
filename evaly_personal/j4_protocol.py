@@ -13,6 +13,7 @@ LOOPBACK = "j4-loopback-v1"
 PROVIDER = "j4-openrouter-v1"
 ENDPOINT = "/api/v1/chat/completions"
 LOAD = "<load:ci-debug>"
+RESUME = "Poursuis la demande initiale."
 LIMITS = {"elapsed_s": 1200, "cost_usd": 2}
 REQUEST_LIMIT = 128
 
@@ -117,6 +118,7 @@ def _pin(draft, binding):
     _text(binding["provider_only"][0])
     model = draft.get("model_binding")
     require(type(model) is dict and model.get("status") == "pinned_by_ayo"
+            and binding["model_revision"] != binding["model_id"]
             and model.get("provider") == "OpenRouter" and model.get("endpoint_url") == "https://openrouter.ai" + ENDPOINT
             and model.get("model_id") == binding["model_id"] and model.get("canonical_slug") == binding["model_revision"]
             and model.get("effort") == binding["effort"] and model.get("usage_cost_field") == "/usage/cost"
@@ -194,12 +196,14 @@ def tools(draft, arm):
             for t in draft["tools"][description]]
 
 
-def conditions(plan, case, arm, loaded):
+def conditions(plan, case, arm, loaded, *, resume=None):
     draft = plan["draft"]
     skill, _ = factors(draft, arm)
     subject = draft["skills"][skill]["sha256"] if loaded else digest([])
-    return dict(instructions_sha256=digest([case["request"], subject,
-                                           discovery(plan) if "family" in case else None]),
+    instructions = [case["request"], subject, discovery(plan) if "family" in case else None]
+    if resume is not None:
+        instructions.append(resume)
+    return dict(instructions_sha256=digest(instructions),
                 tools_sha256=digest(tools(draft, arm)), skills_sha256=subject)
 
 

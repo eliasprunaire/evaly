@@ -95,6 +95,7 @@ MEASURES = (("target_errors", "Erreurs visées"), ("completed", "Résultats obte
             ("clean", "Réussites sans erreur"), ("unauthorized_attempts", "Tentatives hors autorisation"),
             ("tool_calls", "Appels d’outil"))
 AA_ISSUES = {
+    "model_revision_unconfirmed": "Au moins un tour ne confirme pas la révision du modèle.",
     "incomplete": "La tranche A/A est incomplète ou ne comporte pas trois répétitions.",
     "repeated_evidence": "Des essais ont été réutilisés.",
     "false_adoption": "Deux copies identiques suffiraient à faire retenir une variante.",

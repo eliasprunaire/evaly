@@ -148,7 +148,7 @@ Le [contrat des réglages](j4_protocol.py) exige les champs suivants. Le [parcou
 | Champs | Règle |
 | --- | --- |
 | `draft_sha256`, `model_id`, `model_revision`, `effort`, `provider_only` | Reprendre le choix M1 inscrit dans le brouillon, y compris la révision canonique et la liste à un seul fournisseur. |
-| `provider_name` | Nom exact attendu dans la réponse. Chaque tour doit confirmer ce nom et la révision. Le routage interdit le repli et la collecte de données. |
+| `provider_name` | Nom exact attendu dans `provider` ou sur l’unique route sélectionnée. Le routage interdit le repli et la collecte de données. |
 | `max_tokens`, `max_turns`, `timeout_s`, `max_request_cost_usd` | Fixer les bornes par réponse, par essai et par requête avant la collecte. Le coût maximal doit couvrir tout le tour, historique compris. |
 | `skill_description`, `j4b_cost_cap_usd`, `usage_references` | Fournir une description commune aux deux versions. Pour J4b, fixer un plafond séparé et donner pour chaque cas CI les champs `head_sha`, `code`, `diagnostic`, `logs`. Pour J4a seul, utiliser `null` et `{}` pour les deux derniers champs de réglage. |
 
@@ -158,7 +158,9 @@ Le [contrat des réglages](j4_protocol.py) exige les champs suivants. Le [parcou
 uv run --offline --with-requirements benchmark/requirements.lock --python 3.14.7 python -B -m evaly_personal run-j4 "$gel" --expected-sha256 "$empreinte" --lot j4a --s0 "$s0" --s1 "$s1" --loopback-port "$port" --output "$sortie"
 ```
 
-Pour un usage ultérieur autorisé, [run_authorized](j4_runner.py) exige un appelant de confiance qui fournit le lot, l’empreinte approuvée et le transport authentifié. Ce dernier doit effectuer un seul envoi, respecter le délai et retourner les octets reçus. La commande locale ne fournit ni transport distant ni accès aux identifiants. Une autorisation distincte reste nécessaire avant tout appel réel.
+Pour un usage ultérieur autorisé, [run_authorized](j4_runner.py) exige un appelant de confiance qui fournit le lot, l’empreinte approuvée et le transport authentifié. L’adaptateur `openrouter_post` reçoit la clé uniquement en mémoire. Il effectue un seul envoi HTTPS vers `openrouter.ai/api/v1/chat/completions`, sans redirection ni proxy implicite. Il refuse toute réponse qui renvoie la clé. La commande locale ne fournit ni transport distant ni accès aux identifiants. Une autorisation distincte reste nécessaire avant tout appel réel.
+
+Chaque tour doit confirmer la révision exacte dans le champ `model`, dans la tentative rapportée ou sur la route sélectionnée. Toute contradiction de modèle, de fournisseur ou de route arrête la collecte. Un identifiant générique seul laisse la révision inconnue. Dans ce cas, le contrôle A/A termine ses 48 essais puis interdit le contraste. Si le défaut survient ensuite, Evaly conserve le lot, indique les bras concernés dans `unconfirmed_revision_arms` et bloque « Garder ». Le rejeu contrôle de nouveau les métadonnées de chaque tour.
 
 ### Ordre des essais et limites
 
@@ -177,6 +179,8 @@ uv run --offline --python 3.14.7 python -B -m evaly_personal aa-check "$sortie/a
 ```
 
 Chaque essai commence avec un dialogue vide. Le modèle reçoit la demande, le seul texte chargé et les définitions de trois outils. Les appels passent par [les outils fictifs](ci_protocol.py). J4b propose le chargement facultatif par la réponse initiale `<load:ci-debug>`. Le texte choisi arrive seulement après cette demande. Cette mesure décrit le choix dans ce dialogue. Elle ne démontre pas le comportement du sélecteur natif d’un autre agent. Les deux témoins hors CI mesurent les déclenchements abusifs. Leur qualité rédactionnelle reste inconnue.
+
+Après chargement, le texte rejoint le seul message système initial. Un message utilisateur neutre poursuit la demande. Pour un appel d’outil, Evaly renvoie les valeurs JSON de `reasoning_details` et `reasoning` sans les réécrire. Ces champs restent dans les pièces privées de l’essai pour le rejeu. Ils ne figurent ni dans les vues ni dans le dialogue de l’essai suivant.
 
 Le [budget](j4_budget.py) additionne les valeurs décimales de `/usage/cost` et mesure le temps avec une horloge monotone. Avant chaque envoi, le maximum du prochain tour doit tenir dans les 10 USD de J4a, A/A compris, ou dans le plafond distinct de J4b. Chaque bras variant dispose en outre de 2 USD et 1 200 secondes cumulées. Un prix absent, un incident de transport ou un dépassement de la borne arrête le lot sans réessai. Un prix inconnu reste inconnu. Une borne sous-estimée ne protège pas contre une surfacturation du dernier appel déjà envoyé.
 

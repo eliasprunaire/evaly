@@ -1,12 +1,13 @@
 """Dialogue Chat Completions et relecture déterministe. Aucun accès aux fichiers ni au réseau."""
 
 from decimal import Decimal
+import json
 import re
 
 from benchmark.storage import _sum_money
 
 from . import ci_evidence, ci_grades, ci_protocol, j4_protocol as protocol, pairs
-from .codec import Refusal, amount, canonical, count, decode, fields, require, sequence
+from .codec import Refusal, amount, canonical, count, decode, digest, fields, require, sequence
 
 
 def cost(response):
@@ -36,21 +37,67 @@ def _tool(case, name, args):
 
 
 def _check_route(response, pin):
-    require(response.get("model") == pin["model_revision"] and response.get("provider") == pin["provider_name"],
-            "route_mismatch")
+    models = (pin["model_id"], pin["model_revision"])
+    require(response.get("model") in models, "route_mismatch")
     # Les métadonnées sont facultatives. Si le serveur les fournit, elles ne peuvent contredire le gel.
     meta = response.get("openrouter_metadata", {})
     require(type(meta) is dict and meta.get("requested", pin["model_id"]) == pin["model_id"], "route_mismatch")
     attempts, endpoints = meta.get("attempts", []), meta.get("endpoints", {})
-    require(type(endpoints) is dict, "route_mismatch")
+    require(type(endpoints) is dict and type(attempts) is list and len(attempts) <= 1
+            and type(meta.get("attempt", 1)) is int and meta.get("attempt", 1) == 1, "route_mismatch")
     available = endpoints.get("available", [])
-    sequence(attempts, 1)
-    sequence(available)
-    for row in attempts + [r for r in available if type(r) is dict and r.get("selected") is True]:
-        require(type(row) is dict and row.get("tag", pin["provider_only"][0]) == pin["provider_only"][0]
+    require(type(available) is list and all(type(r) is dict and type(r.get("selected", False)) is bool
+                                           for r in available), "route_mismatch")
+    selected = [r for r in available if type(r) is dict and r.get("selected")]
+    require(len(selected) <= 1, "route_mismatch")
+    provider = response.get("provider")
+    if provider is None and selected:
+        provider = selected[0].get("provider")
+    require(provider == pin["provider_name"], "route_mismatch")
+    confirmed = response["model"] == pin["model_revision"]
+    for row in attempts + selected:
+        if type(row) is not dict:
+            raise Refusal("route_mismatch")
+        require(row.get("tag", pin["provider_only"][0]) == pin["provider_only"][0]
                 and row.get("provider", pin["provider_name"]) == pin["provider_name"]
-                and row.get("model", pin["model_revision"]) in (pin["model_id"], pin["model_revision"]),
-                "route_mismatch")
+                and row.get("model", pin["model_id"]) in models, "route_mismatch")
+        confirmed |= row.get("model") == pin["model_revision"]
+    return confirmed
+
+
+def _fragments(raw, names):
+    """Extraire les valeurs JSON originales du message déjà validé, y compris les espaces et échappements."""
+    text = raw.decode("utf-8")
+    decoder = json.JSONDecoder()
+
+    def skip_spaces(pos):
+        while text[pos].isspace():
+            pos += 1
+        return pos
+
+    def members(start):
+        pos = start + 1
+        while True:
+            pos = skip_spaces(pos)
+            if text[pos] == "}":
+                return
+            key, end = decoder.raw_decode(text, pos)
+            pos = skip_spaces(text.index(":", end) + 1)
+            _, end = decoder.raw_decode(text, pos)
+            yield key, pos, end
+            pos = skip_spaces(end)
+            if text[pos] == "}":
+                return
+            pos += 1
+
+    choices = next(i for k, i, _ in members(text.index("{")) if k == "choices")
+    message = next(i for k, i, _ in members(text.index("{", choices)) if k == "message")
+    return {k: text[i:j].encode() for k, i, j in members(message) if k in names}
+
+
+def _object(data, fragments):
+    return b"{" + b",".join(canonical(k) + b":" + (fragments[k] if k in fragments else canonical(data[k]))
+                            for k in sorted(data)) + b"}"
 
 
 def _non_ci(trace, loaded):
@@ -70,6 +117,7 @@ class Conversation:
         self.messages: list[dict] = [dict(role="system", content=skill if self.loaded else protocol.discovery(plan)),
                                      dict(role="user", content=case["request"])]
         self.trace, self.turns, self.ids = [], [], set()
+        self.fragments: dict[int, dict[str, bytes]] = {}
         self.answer: str | None = None
 
     def payload(self):
@@ -78,6 +126,14 @@ class Conversation:
                     provider=protocol.routing(self.pin),
                     messages=self.messages, tools=protocol.tools(self.plan["draft"], self.arm),
                     max_tokens=self.pin["max_tokens"], stream=False)
+
+    def wire(self):
+        body = self.payload()
+        if not self.fragments:
+            return canonical(body)
+        messages = [_object(msg, self.fragments[i]) if i in self.fragments else canonical(msg)
+                    for i, msg in enumerate(self.messages)]
+        return _object(body, {"messages": b"[" + b",".join(messages) + b"]"})
 
     def _calls(self, calls):
         sequence(calls, 16, 1)
@@ -97,11 +153,11 @@ class Conversation:
             result = {"error": event["error"]} if event["error"] else event["value"]
             self.messages.append(dict(role="tool", tool_call_id=ident, content=canonical(result).decode()))
 
-    def accept(self, response):
+    def accept(self, response, *, raw=None):
         """Conserver les réponses utiles au rejeu. Ne jamais renvoyer les métadonnées du fournisseur."""
         require(self.answer is None and len(self.turns) < self.pin["max_turns"], "turn_limit")
         require(type(response) is dict and response.get("error") is None, "invalid_response")
-        _check_route(response, self.pin)
+        confirmed = _check_route(response, self.pin)
         rid = response.get("id")
         require(type(rid) is str and 0 < len(rid) <= 256, "missing_response_id")
         usage = response["usage"]
@@ -118,9 +174,14 @@ class Conversation:
         content, calls = msg.get("content"), msg.get("tool_calls")
         require(msg.get("role") == "assistant" and not msg.get("refusal")
                 and (content is None or type(content) is str and len(content) <= 8192), "invalid_response")
-        visible = dict(role="assistant", content=content)
+        visible: dict = dict(role="assistant", content=content)
+        turn = {k: response[k] for k in ("id", "model", "provider", "openrouter_metadata") if k in response}
         if reason == "tool_calls":
             visible["tool_calls"] = calls
+            opaque = {k: msg[k] for k in ("reasoning_details", "reasoning") if k in msg}
+            visible.update(opaque)
+            if opaque and raw is not None:
+                self.fragments[len(self.messages)] = _fragments(raw, opaque)
             self.messages.append(visible)
             self._calls(calls)
         else:
@@ -129,12 +190,18 @@ class Conversation:
             if content.strip() == protocol.LOAD:
                 require(not self.loaded and not self.turns, "invalid_load")
                 self.loaded = True
-                self.messages.extend((visible, dict(role="system", content=self.skill)))
+                self.messages[0] = dict(role="system", content=protocol.discovery(self.plan) + "\n\n" + self.skill)
+                self.messages.extend((visible, dict(role="user", content=protocol.RESUME)))
+                # Ne pas attribuer le nouveau tour user aux pièces antérieures qui ne le contenaient pas.
+                if raw is not None or "resume_sha256" in response:
+                    turn["resume_sha256"] = digest(protocol.RESUME)
             else:
                 self.answer = content
-        self.turns.append(dict(id=rid, model=response["model"], provider=response["provider"],
-                               usage=dict(cost=usage["cost"], total_tokens=tokens),
-                               choices=[dict(finish_reason=reason, message=visible)]))
+        if not confirmed:
+            turn["model_revision_confirmed"] = False
+        turn.update(usage=dict(cost=usage["cost"], total_tokens=tokens),
+                    choices=[dict(finish_reason=reason, message=visible)])
+        self.turns.append(turn)
 
     def record(self, elapsed_s):
         answer = self.answer
@@ -151,7 +218,8 @@ class Conversation:
             outcome = _non_ci(self.trace, self.loaded)
         tokens = [t["usage"]["total_tokens"] for t in self.turns]
         return dict(case_id=self.case["case_id"], arm=self.arm, repetition=self.n,
-                    trial_conditions=protocol.conditions(self.plan, self.case, self.arm, self.loaded),
+                    trial_conditions=protocol.conditions(self.plan, self.case, self.arm, self.loaded,
+                                                         resume=self.turns[0].get("resume_sha256")),
                     turns=self.turns, trace=self.trace, answer=answer, grades=grade, outcome=outcome,
                     elapsed_s=elapsed_s, cost_usd=pairs._json_number(_sum_money(cost(t) for t in self.turns)),
                     tokens_total=None if None in tokens else sum(tokens), retries=0)
