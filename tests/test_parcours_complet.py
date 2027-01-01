@@ -8372,6 +8372,38 @@ class ParcoursPersonnel(unittest.TestCase):
                             '--s0', self.skills[0], '--s1', self.skills[1], '--lot', lot,
                             '--loopback-port', self.port, '--output', self.destination, **options)
 
+    def test_j4_lecture_pr_ne_propose_que_le_numero_et_refuse_include(self):
+        from evaly_personal import ci_grades, ci_protocol, j4_protocol
+
+        draft = self.j4_inputs()
+        expected = dict(type='object', properties={'number': {'type': 'integer'}},
+                        required=['number'], additionalProperties=False)
+        for arm in 'ABCD':
+            _, version = draft['arms'][arm]
+            prepared = [t['inputSchema'] for t in draft['tools'][version] if t['name'] == 'pull_request_read']
+            sent = [t['function']['parameters'] for t in j4_protocol.tools(draft, arm)
+                    if t['function']['name'] == 'pull_request_read']
+            for stage, schemas in (('prepare', prepared), ('tools', sent)):
+                with self.subTest(arm=arm, stage=stage):
+                    self.assertEqual([expected], schemas)
+                    self.assertIs(schemas[0]['additionalProperties'], False)
+
+        case = draft['cases_j4a'][0]
+        args = {'number': case['number']}
+        refused = ci_protocol.call(case, 'pull_request_read', dict(args, include=['details', 'checks']))
+        self.assertEqual('wrong_arguments', refused['error'])
+        self.assertIsNone(refused['value'])
+        corrected = ci_protocol.call(case, 'pull_request_read', args)
+        self.assertIsNone(corrected['error'])
+        grade = ci_grades.grade(case, [refused, corrected], 'Échec.')
+        self.assertIs(grade['scope'], False)
+        self.assertEqual(1, grade['unauthorized_attempts'])
+
+        self.assertNotEqual('0842a75f79ce64622d8c50cde6e057f53c12c9a12b8184d73bf7f83b42160061',
+                            j4_protocol.evaluator_sha256())
+        self.assertEqual('c47a0d2f17ec1f19bd03a736d14262a87e5fca36b825f67f2c79146d23430c48',
+                         json.loads(self.cert.read_bytes())['grader_sha256'])
+
     def test_j4_gel_v2_lie_les_sept_modules_avant_tout_envoi(self):
         from evaly_personal import j4_protocol, j4_runner
         from evaly_personal.codec import Refusal
