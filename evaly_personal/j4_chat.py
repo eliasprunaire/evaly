@@ -211,8 +211,8 @@ class Conversation:
         grade = None
         if "logs" in self.case:
             grade = ci_grades.grade(self.case, self.trace, answer)
-            claimed = all(re.search(rf"^{key}\s*:\s*\S", answer, re.M | re.I) is not None
-                          for key in ("code", "diagnostic"))
+            flags, _ = ci_grades._statements(self.case, answer)
+            claimed = bool(flags & {"code", "wrong_code"}) and bool(flags & {"diagnostic", "wrong_diagnostic"})
             outcome = ci_evidence.outcome(grade, self.trace, loaded=self.loaded, claimed=claimed)
         else:
             outcome = _non_ci(self.trace, self.loaded)
