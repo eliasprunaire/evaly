@@ -137,7 +137,11 @@ uv run --offline --with-requirements benchmark/requirements.lock --python 3.14.7
 
 ### Entrées et autorité
 
-`freeze-j4` lit la préparation, le certificat et les réglages privés. La commande crée un nouveau fichier `evaly/j4-frozen/v1`. Elle ne réécrit aucune entrée. Le certificat doit correspondre au rejeu local du corpus. L’empreinte du brouillon, puis celle du gel complet, engagent deux contenus différents. Le gel ne donne aucune autorisation d’exécution.
+`freeze-j4` lit la préparation, le certificat et les réglages privés. La commande crée un nouveau fichier `evaly/j4-frozen/v2`. Elle ne réécrit aucune entrée. Le certificat doit correspondre au rejeu local du corpus. Le gel ne donne aucune autorisation d’exécution.
+
+La commande affiche `evaluator_sha256` et `protocol_sha256`. La première empreinte couvre les octets de sept fichiers locaux. Evaly calcule le SHA-256 de chaque fichier, puis celui de l’objet JSON canonique qui associe chaque nom à son empreinte. Les fichiers sont `ci_evidence.py`, `ci_protocol.py`, `j4_budget.py`, `j4_chat.py`, `j4_evidence.py`, `j4_protocol.py` et `j4_runner.py`. Deux commits qui contiennent les mêmes sept fichiers donnent la même empreinte d’évaluateur. Le certificat couvre séparément `ci_grades.py` via `grader_sha256`.
+
+`protocol_sha256` couvre le plan complet, y compris `evaluator_sha256`, à l’exclusion de sa propre valeur. Le profil de vérification associe les empreintes du correcteur et de l’évaluateur. Avant le premier envoi, le contrôle A/A ou le rejeu, Evaly relit les sept fichiers et refuse tout écart avec `evaluator_mismatch`. Un gel v1 est refusé avec `invalid_protocol`. Conservez le gel d’origine et utilisez un chemin neuf pour tout nouveau gel.
 
 ```sh
 uv run --offline --python 3.14.7 python -B -m evaly_personal freeze-j4 "$preparation" --binding "$reglages" --certificate "$certificat" --output "$gel"

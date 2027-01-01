@@ -39,12 +39,13 @@ def _profiles(plan, arms, missing):
     draft, pin = plan["draft"], plan["binding"]
     revision = digest([pin["model_revision"], pin["provider_name"]])
     grader = draft["calibration_ref"]["grader_sha256"]
+    verification = digest([grader, plan["evaluator_sha256"]])
     parameters = digest(without(pin, "usage_references"))
     for arm, role in zip(arms, v1.ARMS, strict=True):
         subject = draft["skills"][protocol.factors(draft, arm)[0]]["sha256"]
         profile = dict(model=pin["model_id"], effort=pin["effort"], versions=revision, parameters=parameters,
                        protocol=plan["protocol_sha256"], instruction=digest(draft["request_template_f1"]),
-                       skill=subject, delegation=digest(False), verification=grader)
+                       skill=subject, delegation=digest(False), verification=verification)
         raw[role] = profile
         settings: dict = dict(role=role, model_sha256=digest(pin["model_id"]), model_revision_sha256=revision,
                         effort_sha256=digest(pin["effort"]), agent_sha256=digest(_version(plan)),
