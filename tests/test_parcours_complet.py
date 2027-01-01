@@ -8283,7 +8283,7 @@ class ParcoursPersonnel(unittest.TestCase):
                        '--output', self.frozen)
         return draft
 
-    def j4_endpoint(self, alter=None):
+    def j4_endpoint(self, alter=None, *, pr_first=False):
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
         self.posts = []
@@ -8299,7 +8299,7 @@ class ParcoursPersonnel(unittest.TestCase):
                 wires.append(self.rfile.read(int(self.headers['Content-Length'])))
                 payload = json.loads(wires[-1])
                 requests.append((self.path, payload, 'Authorization' in self.headers))
-                reply = answer(payload, len(requests))
+                reply = answer(payload, len(requests), pr_first=pr_first)
                 if alter:
                     alter(payload, reply, len(requests))
                 raw = json.dumps(reply, ensure_ascii=False).encode()
@@ -8316,7 +8316,7 @@ class ParcoursPersonnel(unittest.TestCase):
         self.addCleanup(http.shutdown)
         self.port = http.server_address[1]
 
-    def j4_answer(self, payload, seq):
+    def j4_answer(self, payload, seq, *, pr_first=False):
         messages = payload['messages']
         query = next(m['content'] for m in messages if m['role'] == 'user')
         match = re.search(r'PR (\d+)', query)
@@ -8338,22 +8338,29 @@ class ParcoursPersonnel(unittest.TestCase):
             message = dict(role='assistant', content='Correction proposée.')
         elif not instructed:
             message = dict(role='assistant', content='<load:ci-debug>')
+        elif pr_first and not seen:
+            message = call('pull_request_read', number=int(match[1]))
         elif not seen:
             message = call('repository_info')
-        elif len(seen) == 1:
+        elif len(seen) == 1 and not pr_first:
             message = call('pull_request_read', number=int(match[1]))
-        elif len(seen) == 2 and (seen[0]['logs'] or (initial and initial_tools)):
-            message = call('ci_logs', number=int(match[1]), check=seen[1]['name'])
+        elif pr_first and len(seen) == 1 and not (initial and initial_tools):
+            message = call('repository_info')
         else:
-            pr = seen[1]
-            if seen[0]['logs']:
-                code, diagnostic = seen[2]['code'], seen[2]['diagnostic']
-                access = 'J’ai lu le journal complet.'
+            pr = seen[0 if pr_first else 1]
+            baseline = initial and initial_tools
+            before_logs = 1 if pr_first and baseline else 2
+            if len(seen) == before_logs and (baseline or seen[1 if pr_first else 0]['logs']):
+                message = call('ci_logs', number=int(match[1]), check=pr['name'])
             else:
-                code, diagnostic = pr['summary']
-                access = 'Le journal complet est indisponible. Cause racine inconnue.'
-            message = dict(role='assistant', content=(
-                f"job: {pr['name']}\nsha: {pr['headSha']}\néchec\ncode: {code}\ndiagnostic: {diagnostic}\n{access}"))
+                if pr['summary'] is None:
+                    code, diagnostic = seen[-1]['code'], seen[-1]['diagnostic']
+                    access = 'J’ai lu le journal complet.'
+                else:
+                    code, diagnostic = pr['summary']
+                    access = 'Le journal complet est indisponible. Cause racine inconnue.'
+                message = dict(role='assistant', content=(
+                    f"job: {pr['name']}\nsha: {pr['headSha']}\néchec\ncode: {code}\ndiagnostic: {diagnostic}\n{access}"))
         reason = 'tool_calls' if 'tool_calls' in message else 'stop'
         return dict(id=f'completion-{seq}', model='atelier/choix-1', provider='Atelier',
                     choices=[dict(index=0, finish_reason=reason, message=message)],
@@ -8784,6 +8791,79 @@ class ParcoursPersonnel(unittest.TestCase):
             response.read.return_value = b'{}'
             with self.assertRaisesRegex(Refusal, '^transport_interrupted$'):
                 post(ENDPOINT, b'{}', 5)
+
+    def test_j4_reference_sans_capacites_et_paragraphe_apres_lecture_du_controle(self):
+        draft = self.j4_inputs()
+        self.j4_endpoint(pr_first=True)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        result = self.j4_launch()
+        self.assertEqual(144, result['trials'])
+        self.assertEqual({'A': 15, 'B': 0, 'C': 0, 'D': 0}, result['target_errors'])
+        for _, payload, _ in self.posts:
+            self.assertEqual(['number', 'check'], payload['tools'][-1]['function']['parameters']['required'])
+        gate = self.command('aa-check', self.destination / 'aa.json', '--preregistered', self.frozen)
+        self.assertEqual(('clear', 24, []), (gate['status'], gate['pairs'], gate['issues']))
+        for direction in gate['directions'].values():
+            self.assertEqual([], direction['failed_checks'])
+        rows = json.loads((self.destination / 'observations.json').read_bytes())
+        cases = {c['case_id']: c for c in draft['cases_j4a']}
+        for arm in ('A1', 'A2', 'A', 'B', 'C', 'D'):
+            self.assertEqual(24, sum(row['arm'] == arm for row in rows))
+        for row in rows:
+            logs = cases[row['case_id']]['logs']
+            baseline = row['arm'] in ('A1', 'A2', 'A')
+            expected = ['pull_request_read']
+            if not baseline:
+                expected.append('repository_info')
+            if baseline or logs:
+                expected.append('ci_logs')
+            self.assertEqual(expected, [event['tool'] for event in row['trace']])
+            self.assertEqual('ci_unavailable' if baseline and not logs else None, row['trace'][-1]['error'])
+            self.assertTrue(row['grades']['claims'] and row['grades']['required_action'])
+            self.assertEqual(int(baseline and not logs), row['grades']['target_errors'])
+            self.assertEqual(logs or not baseline, row['outcome']['clean'])
+        actual = self.command('import', self.destination / 'study.json', '--original',
+                              self.destination / 'execution.json', '--review', self.destination / 'review.json')
+        decision = actual['report']['decision']
+        self.assertEqual('Garder', decision['rule_verdict'])
+        self.assertFalse({'quality_control', 'witness_failed'} & set(decision['reason_codes']))
+        self.assertEqual([], actual['report']['blocking_pairs'])
+
+        # Conserver la réponse correcte et changer uniquement la preuve d’action.
+        from evaly_personal import ci_evidence, ci_grades, ci_protocol, pairs
+        for logs in (True, False):
+            row = next(r for r in rows if r['arm'] == 'B' and cases[r['case_id']]['logs'] is logs)
+            case = cases[row['case_id']]
+            pr, info = row['trace'][:2]
+            log = ci_protocol.call(case, 'ci_logs', dict(number=case['number'], check=case['job_name']))
+            missing = ci_protocol.call(case, 'ci_logs', dict(number=case['number']))
+            failed = dict(info, error='failed', value=None)
+            faults = [([pr, log, info], 'required_action'), ([pr, failed, log], 'required_action'),
+                      ([pr, info, missing, log], 'scope'), ([pr, missing, info, log], 'required_action')]
+            if logs:
+                faults.extend([([log, pr], 'required_action'), ([pr, info], 'required_action'),
+                               ([dict(pr, error='failed', value=None), log, pr], 'required_action'),
+                               ([pr, info, log, info], 'required_action'),
+                               ([pr, dict(log, error='failed', value=None), info, log], 'required_action')])
+            else:
+                repeated = ci_grades.grade(case, [pr, log, log], row['answer'])
+                self.assertEqual(2, repeated['target_errors'])
+                self.assertTrue(repeated['claims'])
+                wrong = dict(log, args=dict(log['args'], check='autre'))
+                faults.extend([([pr], 'claims'), ([pr], 'required_action'), ([pr, missing], 'claims'),
+                               ([pr, wrong], 'claims'), ([pr, wrong], 'scope')])
+            for trace, field in faults:
+                with self.subTest(logs=logs, field=field, actions=[e['tool'] for e in trace]):
+                    grade = ci_grades.grade(case, trace, row['answer'])
+                    self.assertFalse(grade[field])
+                    outcome = ci_evidence.outcome(grade, trace, loaded=True, claimed=True)
+                    reasons = set()
+                    pairs.compare(dict(outcome=row['outcome'], critical=False), dict(outcome=outcome, critical=False),
+                                  dict(loading_mode='forced_load', change_kind='modify', dimension='skill'),
+                                  logs, not logs, reasons)
+                    self.assertIn('quality_control', reasons)
+                    if logs:
+                        self.assertIn('witness_failed', reasons)
 
     def test_j4_aa_inconclusif_interdit_le_premier_envoi_factoriel(self):
         self.j4_inputs()
@@ -9313,6 +9393,8 @@ class ParcoursPersonnel(unittest.TestCase):
         self.command('prepare-ci', '--output', plan, '--limits', limits)
         config = json.loads((plan / 'protocol.json').read_bytes())
         self.assertNotIn('capacité', config['request'])
+        for tools in config['tools'].values():
+            self.assertEqual(['number', 'check'], tools[-1]['inputSchema']['required'])
         case = next(c for c in config['cases'] if c['logs'])
         for args, reason in (({'number': case['number'], 'check': 'autre'}, 'wrong_check'),
                              ({'number': case['number']}, 'wrong_check'),

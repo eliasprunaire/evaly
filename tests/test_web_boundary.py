@@ -147,10 +147,11 @@ class PersonalBoundary(unittest.TestCase):
             for markup in (page_for(home, accepted['dossier']), render(accepted, compact=True)):
                 html = markup.decode()
                 for part in ('Contrôles indépendants', 'Diagnostic', '0 défaut manqué sur 10',
-                             '0 faux rejet sur 10', '0 indéterminé', '0 illisible',
+                             '0 indéterminé', '0 illisible',
                              '9 chargements sur 9', 'Avis limité aux situations vérifiées',
                              'Le déclenchement en usage courant reste à évaluer'):
                     self.assertIn(part, html)
+                self.assertEqual(['14'] * 5, re.findall(r'0 faux rejet sur (\d+)', html))
                 self.assertEqual({accepted['report']['report_sha256']}, set(re.findall(r'[0-9a-f]{64}', html)))
             self.assertEqual(set(verdict.REASONS), set(local_views.REASONS))
             self.assertEqual(set(verdict.PROOFS), set(local_views.PROOFS))
