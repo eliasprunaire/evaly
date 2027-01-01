@@ -8365,6 +8365,55 @@ class ParcoursPersonnel(unittest.TestCase):
                             '--s0', self.skills[0], '--s1', self.skills[1], '--lot', lot,
                             '--loopback-port', self.port, '--output', self.destination, **options)
 
+    def test_j4_gel_v2_lie_les_sept_modules_avant_tout_envoi(self):
+        from evaly_personal import j4_protocol, j4_runner
+        from evaly_personal.codec import Refusal
+        from unittest.mock import Mock
+
+        self.j4_inputs()
+        self.j4_endpoint()
+        receipt = self.command(*self.freeze)
+        plan = json.loads(self.frozen.read_bytes())
+        self.assertEqual('evaly/j4-frozen/v2', plan['schema'])
+        modules = ('ci_evidence.py', 'ci_protocol.py', 'j4_budget.py', 'j4_chat.py',
+                   'j4_evidence.py', 'j4_protocol.py', 'j4_runner.py')
+        root = self.examples.parent
+        hashes = {name: sha256((root / name).read_bytes()).hexdigest() for name in modules}
+        self.assertEqual(self.digest(hashes), plan['evaluator_sha256'])
+        self.assertEqual(plan['evaluator_sha256'], receipt['evaluator_sha256'])
+        self.seal = receipt['protocol_sha256']
+        body = {k: v for k, v in plan.items() if k != 'protocol_sha256'}
+        self.assertEqual(self.digest(body), self.seal)
+        j4_protocol.validate(plan, self.seal)
+        legacy = dict(body, schema='evaly/j4-frozen/v1')
+        legacy.pop('evaluator_sha256')
+        with self.assertRaisesRegex(Refusal, '^invalid_protocol$'):
+            j4_protocol.validate(dict(legacy, protocol_sha256=self.digest(legacy)))
+        for variant, reason in ((dict(body, extra=False), 'invalid_fields'),
+                                (dict(body, evaluator_sha256='xyz'), 'invalid_sha256'),
+                                (dict(body, evaluator_sha256='0' * 64), 'evaluator_mismatch')):
+            with self.subTest(reason=reason), self.assertRaisesRegex(Refusal, f'^{reason}$'):
+                j4_protocol.validate(dict(variant, protocol_sha256=self.digest(variant)))
+
+        read = Path.read_bytes
+        post = Mock(side_effect=AssertionError('aucun envoi'))
+        for name in modules:
+            def changed(path):
+                return read(path) + (b' ' if path == root / name else b'')
+
+            with self.subTest(module=name), patch.object(Path, 'read_bytes', changed):
+                other = j4_protocol.evaluator_sha256()
+                self.assertNotEqual(self.seal, self.digest(dict(body, evaluator_sha256=other)))
+                with self.assertRaisesRegex(Refusal, '^evaluator_mismatch$'):
+                    j4_protocol.validate(plan, self.seal)
+                self.j4_launch(error='evaluator_mismatch')
+                with self.assertRaisesRegex(Refusal, '^evaluator_mismatch$'):
+                    j4_runner.run_authorized(self.frozen, approved_sha256=self.seal, lot='j4a',
+                                             output=self.destination, skills={}, post=post)
+                self.assertFalse(self.destination.exists())
+        post.assert_not_called()
+        self.assertEqual([], self.posts)
+
     def test_j4_http_local_du_temoin_aux_quatre_bras_et_import(self):
         draft = self.j4_inputs()
         inputs = [self.draft, self.pin, self.cert, *self.skills]
@@ -8409,6 +8458,23 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertTrue(all((f.stat().st_mode & 0o777) == 0o600 for f in directory.iterdir()))
         aa, ab, observations = [json.loads((directory / (name + '.json')).read_bytes())
                                 for name in ('aa', 'study', 'observations')]
+        from evaly_personal import j4_evidence, j4_protocol
+        from evaly_personal.codec import Refusal
+        review = json.loads((directory / 'review.json').read_bytes())
+        plan = review['j4']['plan']
+        profiles = json.loads((directory / 'execution.json').read_bytes())['profiles']
+        grader = draft['calibration_ref']['grader_sha256']
+        for item in ab['profiles']:
+            profile = profiles[item['profile_id']]
+            self.assertEqual(self.digest([grader, plan['evaluator_sha256']]), profile['verification'])
+            self.assertEqual(self.digest(profile), item['requested']['profile_sha256'])
+            self.assertEqual(grader, item['requested']['grader_sha256'])
+        with patch.object(j4_protocol, 'evaluator_sha256', return_value='0' * 64), \
+                patch.object(j4_protocol, 'inventory', side_effect=AssertionError('aucun rejeu')):
+            with self.assertRaisesRegex(Refusal, '^evaluator_mismatch$'):
+                j4_evidence.check_control(aa, plan)
+            with self.assertRaisesRegex(Refusal, '^evaluator_mismatch$'):
+                j4_evidence.verify(ab, review)
         self.assertEqual(144, len(observations))
         self.assertEqual(48, len(aa['trials']))
         self.assertEqual(48, len(ab['trials']))
