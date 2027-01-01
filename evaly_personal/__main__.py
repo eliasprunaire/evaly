@@ -38,7 +38,7 @@ def parser():
         freeze.add_argument("--" + arg, type=Path, required=True)
     run = commands.add_parser("run-j4", allow_abbrev=False, help="Tester le protocole fictif sur 127.0.0.1 uniquement")
     run.add_argument("file", type=Path)
-    run.add_argument("--lot", choices=("j4a", "j4b"), required=True)
+    run.add_argument("--lot", choices=("j4a", "j4b", "j4b_v2"), required=True)
     run.add_argument("--expected-sha256", required=True)
     run.add_argument("--loopback-port", type=int, required=True)
     for arg in ("s0", "s1", "output"):
@@ -103,6 +103,9 @@ def run(args):
         return dict(protocol_sha256=plan["protocol_sha256"], evaluator_sha256=plan["evaluator_sha256"],
                     synthetic=plan["draft"]["synthetic"], authorizes_execution=False)
     if action == "run-j4":
+        if args.lot == "j4b_v2":
+            from . import j4b_v2
+            return j4b_v2.loopback(args)
         from . import j4_runner
         return j4_runner.loopback(args)
     if action == "calibrate":
