@@ -10472,6 +10472,202 @@ class ParcoursPersonnel(unittest.TestCase):
         self.assertEqual('Preuves insuffisantes', receipt['report']['decision']['rule_verdict'])
         self.assertEqual(1, receipt['summary']['calibration']['diagnosis']['unreadable'])
 
+    def test_j4_usage_v2_run_authorized_openrouter_et_plafond_dedie(self):
+        from unittest.mock import MagicMock
+        from evaly_personal import ci_protocol, j4_protocol, j4_runner, j4b_v2
+        from evaly_personal.codec import Refusal
+
+        self.assertEqual('eb9a9cd4cf765f1c2e8182d94034d563c47e7f24f5d7d2b7d7af47d5bf43e216',
+                         j4_protocol.evaluator_sha256())
+        self.assertNotEqual(j4_protocol.evaluator_sha256(), j4b_v2.evaluator_sha256())
+
+        draft = self.j4_inputs(j4b_cost_cap_usd=2)
+        self.seal = self.command(*self.freeze)['protocol_sha256']
+        marker = 'cle-fictive-j4b-v2-test'
+        skill_paths = {'S0': self.skills[0], 'S1': self.skills[1]}
+        with patch('evaly_personal.j4_protocol.skills', side_effect=AssertionError('aucune lecture de skill')):
+            for bad_cap in (None, 0, -1, True, '5', 10.01, float('inf')):
+                with self.subTest(bad_cap=bad_cap), self.assertRaisesRegex(Refusal, '^invalid_limits$'):
+                    j4b_v2.run_authorized(self.frozen, approved_sha256=self.seal, output=self.root / 'bad-cap',
+                                          skills=skill_paths, post=lambda p, b, t: b'{}', j4b_v2_cost_cap_usd=bad_cap)
+            with self.assertRaisesRegex(Refusal, '^wrong_transport$'):
+                j4b_v2.run_authorized(self.frozen, approved_sha256=self.seal, output=self.root / 'no-post',
+                                      skills=skill_paths, post=None, j4b_v2_cost_cap_usd=5)
+            with self.assertRaisesRegex(Refusal, '^evaluator_mismatch$'):
+                j4b_v2.run_authorized(self.frozen, approved_sha256=self.seal, output=self.root / 'bad-eval',
+                                      skills=skill_paths, post=lambda p, b, t: b'{}', j4b_v2_cost_cap_usd=5,
+                                      approved_evaluator_sha256='0' * 64)
+            with self.assertRaisesRegex(Refusal, '^wrong_transport$'):
+                j4b_v2.run_authorized(self.frozen, approved_sha256=self.seal, output=self.root / 'synth',
+                                      skills=skill_paths, post=lambda p, b, t: b'{}', j4b_v2_cost_cap_usd=5)
+        self.assertFalse((self.root / 'synth').exists())
+
+        # Option CLI loopback sur j4b_v2, et refus sur les autres lots.
+        self.j4_endpoint(pr_first=True, spontaneous=True)
+        self.destination = self.root / 'loopback-cap'
+        self.command('run-j4', self.frozen, '--expected-sha256', self.seal,
+                     '--s0', self.skills[0], '--s1', self.skills[1], '--lot', 'j4b_v2',
+                     '--loopback-port', self.port, '--j4b-v2-cost-cap-usd', '0.01',
+                     '--output', self.destination, error='global_cost_cap')
+        self.assertEqual(1, len(self.posts))
+        self.assertEqual(0.01, json.loads((self.destination / 'result.json').read_bytes())['j4b_v2_cost_cap_usd'])
+        for other_lot in ('j4a', 'j4b'):
+            self.command('run-j4', self.frozen, '--expected-sha256', self.seal,
+                         '--s0', self.skills[0], '--s1', self.skills[1], '--lot', other_lot,
+                         '--loopback-port', self.port, '--j4b-v2-cost-cap-usd', '5',
+                         '--output', self.root / f'bad-{other_lot}', error='invalid_arguments')
+
+        # Gel réel (synthetic=False) patché sur deux textes fictifs sans lire aucun skill installé.
+        real_draft = dict(draft, synthetic=False, context='frozen-dc02e4c-daff4d0',
+                          f1_validation_summary=dict(overlaps=0, sound_passed='8/8', negatives_caught='42/42'))
+        real_draft.pop('draft_sha256')
+        real_draft['draft_sha256'] = self.digest(real_draft)
+        pin = dict(json.loads(self.pin.read_bytes()), draft_sha256=real_draft['draft_sha256'], j4b_cost_cap_usd=2)
+        real_frozen = self.root / 'real-frozen.json'
+        with patch.object(ci_protocol, 'SKILLS', real_draft['skills']):
+            real_seal = self.command('freeze-j4', self.j4_private(real_draft, 'real-draft.json'),
+                                     '--binding', self.j4_private(pin, 'real-pin.json'),
+                                     '--certificate', self.cert, '--output', real_frozen)['protocol_sha256']
+            sent, seq = [], [0]
+
+            def make_https(per_cost=0.00012345, reflect=False):
+                class FakeResponse:
+                    def __init__(self, raw):
+                        self.status = 200
+                        self.length = len(raw)
+                        self._raw = raw
+
+                    def read(self, _limit):
+                        return self._raw
+
+                    def close(self):
+                        pass
+
+                class FakeConn:
+                    def __init__(self, host, timeout=None):
+                        self.host = host
+                        self.timeout = timeout
+                        self.sock = MagicMock()
+                        self._raw = b'{}'
+
+                    def connect(self):
+                        pass
+
+                    def request(self, method, path, body=None, headers=None):
+                        seq[0] += 1
+                        payload = json.loads(body)
+                        sent.append((self.host, method, path, headers, payload))
+                        reply = self.answer(payload, seq[0], pr_first=True, spontaneous=True)
+                        reply['usage']['cost'] = per_cost
+                        if reflect:
+                            reply['choices'][0]['message'] = dict(role='assistant', content='fuite ' + marker)
+                        self._raw = json.dumps(reply, ensure_ascii=False).encode()
+
+                    def getresponse(self):
+                        return FakeResponse(self._raw)
+
+                    def close(self):
+                        pass
+
+                FakeConn.answer = self.j4_answer
+                return FakeConn
+
+            dest_ok = self.root / 'auth-ok'
+            with patch.object(j4_runner, 'HTTPSConnection', make_https()):
+                receipt = j4b_v2.run_authorized(
+                    real_frozen, approved_sha256=real_seal,
+                    approved_evaluator_sha256=j4b_v2.evaluator_sha256(),
+                    output=dest_ok, skills=skill_paths,
+                    post=j4b_v2.openrouter_post(marker), j4b_v2_cost_cap_usd=5)
+            self.assertEqual(('complete', 150, False, False, False, 5), tuple(receipt[k] for k in (
+                'status', 'trials', 'synthetic', 'activated', 'authorizes_execution', 'j4b_v2_cost_cap_usd')))
+            design = json.loads((dest_ok / 'protocol.json').read_bytes())
+            self.assertEqual('evaly/j4b-v2/authorized/v1', design['schema'])
+            self.assertIs(design['synthetic'], False)
+            self.assertEqual(5, design['j4b_v2_cost_cap_usd'])
+            self.assertTrue(sent and all(h == 'openrouter.ai' and m == 'POST' and p == '/api/v1/chat/completions'
+                                         and hdr['Authorization'] == 'Bearer ' + marker
+                                         and hdr['X-OpenRouter-Metadata'] == 'enabled'
+                                         for h, m, p, hdr, _ in sent))
+            for item in dest_ok.iterdir():
+                self.assertNotIn(marker, item.read_text(encoding='utf-8'))
+
+            # Le plafond dédié 2,50 USD dépasse j4b_cost_cap_usd=2 puis arrête proprement avant 2,51 USD.
+            sent.clear()
+            seq[0] = 0
+            dest_cap = self.root / 'auth-cap'
+            with patch.object(j4_runner, 'HTTPSConnection', make_https(per_cost=0.01)):
+                with self.assertRaisesRegex(Refusal, '^global_cost_cap$'):
+                    j4b_v2.run_authorized(
+                        real_frozen, approved_sha256=real_seal,
+                        approved_evaluator_sha256=j4b_v2.evaluator_sha256(),
+                        output=dest_cap, skills=skill_paths,
+                        post=j4b_v2.openrouter_post(marker), j4b_v2_cost_cap_usd=2.5)
+            cap_receipt = json.loads((dest_cap / 'result.json').read_bytes())
+            self.assertEqual(('stopped', 'global_cost_cap', 2.5),
+                             (cap_receipt['status'], cap_receipt['reason'], cap_receipt['j4b_v2_cost_cap_usd']))
+            self.assertGreater(float(cap_receipt['known_cost_usd']), 2.0)
+            self.assertLessEqual(float(cap_receipt['known_cost_usd']), 2.5)
+            self.assertEqual(250, cap_receipt['requests'])
+
+            # Une réponse réfléchissant la clé est refusée sans fuite dans les artefacts écrits.
+            sent.clear()
+            seq[0] = 0
+            dest_leak = self.root / 'auth-leak'
+            with patch.object(j4_runner, 'HTTPSConnection', make_https(reflect=True)):
+                with self.assertRaisesRegex(Refusal, '^credential_reflected$'):
+                    j4b_v2.run_authorized(
+                        real_frozen, approved_sha256=real_seal,
+                        approved_evaluator_sha256=j4b_v2.evaluator_sha256(),
+                        output=dest_leak, skills=skill_paths,
+                        post=j4b_v2.openrouter_post(marker), j4b_v2_cost_cap_usd=5)
+            leak_receipt = json.loads((dest_leak / 'result.json').read_bytes())
+            self.assertEqual(('stopped', 'credential_reflected', False),
+                             (leak_receipt['status'], leak_receipt['reason'], leak_receipt['cost_known']))
+            for item in dest_leak.iterdir():
+                self.assertNotIn(marker, item.read_text(encoding='utf-8'))
+
+    def test_contrats_v1_idempotence_replays_et_invalidation(self):
+        first = self.command(*self.native)
+        relay_1 = self.command('import', self.examples / 'relay.json')
+        again_native = self.command(*self.native)
+        again_relay = self.command('import', self.examples / 'relay.json')
+        self.assertEqual(1, first['revision'])
+        self.assertEqual(2, relay_1['revision'])
+        self.assertEqual(first['dossier'], relay_1['dossier'])
+        self.assertEqual(30, relay_1['report']['inputs']['dedup_summary']['duplicates_merged'])
+        for item in (again_native, again_relay):
+            self.assertEqual(relay_1['dossier'], item['dossier'])
+            self.assertEqual(relay_1['revision'], item['revision'])
+            self.assertEqual(relay_1['report']['report_sha256'], item['report']['report_sha256'])
+            self.assertEqual(relay_1['report']['computed_at'], item['report']['computed_at'])
+        self.assertEqual(30, self.command('list')['observations'])
+
+        self.home = self.root / 'inverse'
+        rev_relay = self.command('import', self.examples / 'relay.json')
+        rev_native = self.command(*self.native)
+        rev_relay_2 = self.command('import', self.examples / 'relay.json')
+        self.assertNotEqual(rev_relay['dossier'], rev_native['dossier'])
+        self.assertEqual(first['dossier'], rev_native['dossier'])
+        self.assertEqual(relay_1['report']['inputs']['bundle_digests'], rev_native['report']['inputs']['bundle_digests'])
+        self.assertEqual(relay_1['report']['decision']['rule_verdict'], rev_native['report']['decision']['rule_verdict'])
+        self.assertEqual(30, rev_native['report']['inputs']['dedup_summary']['duplicates_merged'])
+        self.assertEqual(rev_native['revision'], rev_relay_2['revision'])
+        self.assertEqual(rev_native['report']['report_sha256'], rev_relay_2['report']['report_sha256'])
+        self.assertEqual((30, 0), (self.command('list')['observations'], self.command('list')['rejected']))
+
+        self.home = self.root / 'study-idempotence'
+        s1 = self.command(*self.study)
+        s2 = self.command(*self.study)
+        self.assertEqual((1, s1['report']['report_sha256']), (s2['revision'], s2['report']['report_sha256']))
+        inv1 = self.command('invalidate', s1['dossier'])
+        inv2 = self.command('invalidate', s1['dossier'])
+        s3 = self.command(*self.study)
+        for item in (inv1, inv2, s3):
+            self.assertEqual(2, item['revision'])
+            self.assertEqual(inv1['report']['report_sha256'], item['report']['report_sha256'])
+            self.assertIn('invalidated', item['report']['decision']['reason_codes'])
+
 
 if __name__ == '__main__':
     unittest.main()
