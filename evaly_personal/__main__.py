@@ -41,6 +41,7 @@ def parser():
     run.add_argument("--lot", choices=("j4a", "j4b", "j4b_v2"), required=True)
     run.add_argument("--expected-sha256", required=True)
     run.add_argument("--loopback-port", type=int, required=True)
+    run.add_argument("--j4b-v2-cost-cap-usd", type=float, default=None)
     for arg in ("s0", "s1", "output"):
         run.add_argument("--" + arg, type=Path, required=True)
     plan = commands.add_parser("prepare-ci", help="Préparer le plan fictif à quatre bras et le gabarit d’usage")
@@ -106,6 +107,7 @@ def run(args):
         if args.lot == "j4b_v2":
             from . import j4b_v2
             return j4b_v2.loopback(args)
+        require(args.j4b_v2_cost_cap_usd is None, "invalid_arguments")
         from . import j4_runner
         return j4_runner.loopback(args)
     if action == "calibrate":
