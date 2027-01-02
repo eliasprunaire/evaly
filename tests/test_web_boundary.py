@@ -156,6 +156,15 @@ class PersonalBoundary(unittest.TestCase):
             self.assertEqual(set(verdict.REASONS), set(local_views.REASONS))
             self.assertEqual(set(verdict.PROOFS), set(local_views.PROOFS))
             self.assertEqual(set(pairs.LOSS_CODES), set(local_views.LOSSES))
+            from evaly_personal import store as local_store
+            public_pairs = local_store.public_receipt(data)['pairs']
+            self.assertEqual(len(data['pairs']), len(public_pairs))
+            allowed_cells = {'ok', 'error', 'regression', 'incomplete'}
+            for pair in public_pairs:
+                self.assertIn(pair['baseline_cell'], allowed_cells)
+                self.assertIn(pair['variant_cell'], allowed_cells)
+                self.assertNotIn('trace', pair)
+                self.assertNotRegex(str(pair), r'[0-9a-f]{64}')
 
 
 if __name__ == '__main__':

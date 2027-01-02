@@ -79,7 +79,7 @@ def parser():
                               ("web", "Ouvrir un serveur de lecture temporaire sur la boucle locale")):
         command = commands.add_parser(action, help=help_text, allow_abbrev=False)
         command.add_argument("dossier")
-        if action == "show":
+        if action in ("show", "export"):
             command.add_argument("--revision", type=int)
         if action == "export":
             command.add_argument("--format", choices=("json", "t3"), default="json")
@@ -167,11 +167,14 @@ def run(args):
         revision = getattr(args, "revision", None)
         require(revision is None or revision > 0, "invalid_revision")
         data = store.load(db, args.dossier, revision)
+        historical = False
+        if revision is not None:
+            current = store.load(db, args.dossier)
+            historical = current["report"]["report_sha256"] != data["report"]["report_sha256"]
         if action == "show":
             response = store.public_receipt(data)
             if revision is not None:
-                current = store.load(db, args.dossier)
-                response["historical"] = current["report"]["report_sha256"] != data["report"]["report_sha256"]
+                response["historical"] = historical
             return response
     if args.format == "json":
         v1.check(data["report"])
@@ -181,9 +184,10 @@ def run(args):
     else:
         from .views import render
         require(args.output, "invalid_output")
-        content = render(data, compact=True)
+        content = render(data, compact=True, historical=historical)
     _write(args.output, content)
-    return dict(format=args.format, report_sha256=data["report"]["report_sha256"], sent=False)
+    return dict(format=args.format, report_sha256=data["report"]["report_sha256"], sent=False,
+                revision=data["revision"], historical=historical)
 
 
 def main(argv=None):

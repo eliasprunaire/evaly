@@ -359,15 +359,16 @@ def _uncertainty(summary):
     return "".join(parts)
 
 
-def _compact(data):
+def _compact(data, *, historical=False):
     r, s = data["report"], data["summary"]
     d = r["decision"]
     title, missing = _next(d)
     css = (ROOT / "summary.css").read_text(encoding="utf-8")
     sha = b64encode(sha256(css.encode()).digest()).decode()
     csp = f"default-src 'none'; style-src 'sha256-{sha}'; base-uri 'none'; form-action 'none'"
-    first = ("<p class=\"notice\">Origine non confirmée. Ces déclarations restent séparées.</p>"
-             if data["declared"] else "")
+    first = '<p class="notice">Révision historique. Lecture seule.</p>' if historical else ""
+    if data["declared"]:
+        first += '<p class="notice">Origine non confirmée. Ces déclarations restent séparées.</p>'
     items, other = [], []
     for p in data["pairs"]:
         section = items if p["target"] or p["causes"] else other
@@ -569,11 +570,11 @@ def _details(data):
                      resume=CAP[r["economics"]["cap_status"]]) + repeat)
 
 
-def render(data, *, compact=False, selected=None, history=None):
+def render(data, *, compact=False, selected=None, history=None, historical=False):
     r, s = data["report"], data["summary"]
     verdict.validate(r)
     if compact:
-        return _compact(data)
+        return _compact(data, historical=historical)
     d = r["decision"]
     title = _title(data)
     rule = d["rule_verdict"]
