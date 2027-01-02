@@ -1,6 +1,7 @@
-"""J4b-v2. Comparaison descriptive sur boucle locale, sans verdict ni transport fournisseur."""
+"""J4b-v2. Comparaison descriptive sur boucle locale ou exécution autorisée hors CLI."""
 
 from copy import copy
+from decimal import Decimal
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
@@ -10,10 +11,12 @@ from uuid import uuid4
 from benchmark.storage import _root_path, _sum_money
 
 from . import ci_protocol, j4_chat, j4_evidence, j4_protocol as protocol, j4_runner as runner, private
-from .codec import MAX_BYTES, Refusal, canonical, count, digest, read, require, timestamp, unique, utc
+from .codec import MAX_BYTES, Refusal, amount, canonical, count, digest, read, require, timestamp, unique, utc
 from .j4_budget import Budget
+from .pairs import _json_number
 
 LOT = "j4b_v2"
+openrouter_post = runner.openrouter_post
 # Le premier facteur change le mécanisme de chargement, les deux autres les descriptions.
 ARMS = {
     "U_TEXT": ("text_tag", "D0", "T0"),
@@ -35,6 +38,21 @@ CONTRASTS = {
     "tool_description_delta": {"U_C": 1, "U_A": -1},
     "interaction": {"U_D": 1, "U_C": -1, "U_B": -1, "U_A": 1},
 }
+MAX_COST_CAP_USD = len(ARMS) * protocol.LIMITS["cost_usd"]
+
+
+def _validate_cap(cap):
+    try:
+        amount(cap)
+    except Refusal:
+        raise Refusal("invalid_limits") from None
+    require(0 < cap <= MAX_COST_CAP_USD, "invalid_limits")
+    value = Decimal(str(cap))
+    try:
+        _json_number(value)
+    except Refusal:
+        raise Refusal("invalid_limits") from None
+    return value
 
 
 def evaluator_sha256():
@@ -74,23 +92,33 @@ def inventory(plan):
     return dev + holdout
 
 
-def _design(plan):
+def _design(plan, *, synthetic=True, j4b_v2_cost_cap_usd=None):
+    cases = inventory(plan)
     descriptions = {"D0": plan["binding"]["skill_description"], "D1": D1}
     require(descriptions["D0"] != D1, "invalid_design")
+    cap = (_validate_cap(j4b_v2_cost_cap_usd) if j4b_v2_cost_cap_usd is not None
+           else Decimal(str(plan["binding"]["j4b_cost_cap_usd"])))
     arms = {}
     for arm, (mode, discovery, tools) in ARMS.items():
         prompt = protocol.discovery(plan) if mode == "text_tag" else (
             "Skill disponible · ci-debug. " + descriptions[discovery]
             + " Pour le charger, appeler load_skill avec le nom ci-debug. Sinon traiter la demande.")
         arms[arm] = dict(load_mode=mode, discovery=discovery, tools=tools, skill="S1", prompt=prompt)
-    return dict(schema="evaly/j4b-v2/loopback/v1", synthetic=True, activated=False, authorizes_execution=False,
+    return dict(schema="evaly/j4b-v2/loopback/v1" if synthetic else "evaly/j4b-v2/authorized/v1",
+                synthetic=synthetic, activated=False, authorizes_execution=False,
                 base_protocol_sha256=plan["protocol_sha256"], evaluator_sha256=evaluator_sha256(),
-                arms=arms, load_tool=LOAD, cases=inventory(plan), repetitions=3, contrasts=CONTRASTS,
+                j4b_v2_cost_cap_usd=_json_number(cap),
+                arms=arms, load_tool=LOAD, cases=cases, repetitions=3, contrasts=CONTRASTS,
                 limits_per_arm=protocol.LIMITS, skill_sha256=plan["draft"]["skills"]["S1"]["sha256"])
 
 
 class UsageBudget(Budget):
     """Les cinq bras ont les mêmes plafonds, y compris le témoin texte."""
+
+    def __init__(self, plan, *, cap_usd=None):
+        super().__init__(plan, LOT)
+        if cap_usd is not None:
+            self.cap = _validate_cap(cap_usd)
 
     def allowance(self, arm, elapsed):
         timeout = super().allowance(arm, elapsed)
@@ -192,29 +220,32 @@ def _summary(rows):
     return dict(arms=arms, contrasts=deltas)
 
 
-def loopback(args):
-    port = args.loopback_port
-    count(port, 65535, 1)
-    plan = private.read(args.file)
-    require(type(args.expected_sha256) is str, "invalid_protocol")
-    protocol.validate(plan, args.expected_sha256)
-    require(plan["draft"]["synthetic"] is True, "wrong_transport")
+def _run(path, *, expected_sha256, output, skills, post, synthetic,
+         j4b_v2_cost_cap_usd=None, approved_evaluator_sha256=None):
+    if not synthetic:
+        require(j4b_v2_cost_cap_usd is not None, "invalid_limits")
+    if j4b_v2_cost_cap_usd is not None:
+        _validate_cap(j4b_v2_cost_cap_usd)
+    require(callable(post), "wrong_transport")
+    plan = private.read(path)
+    require(type(expected_sha256) is str, "invalid_protocol")
+    protocol.validate(plan, expected_sha256)
+    if approved_evaluator_sha256 is not None:
+        require(type(approved_evaluator_sha256) is str and approved_evaluator_sha256 == evaluator_sha256(),
+                "evaluator_mismatch")
+    require(plan["draft"]["synthetic"] is synthetic, "wrong_transport")
     require(utc(plan["frozen_at"]) < utc(timestamp()), "invalid_freeze")
-    design = _design(plan)
-    skill = protocol.skills(plan, {"S0": args.s0, "S1": args.s1})["S1"]
+    design = _design(plan, synthetic=synthetic, j4b_v2_cost_cap_usd=j4b_v2_cost_cap_usd)
+    skill = protocol.skills(plan, skills)["S1"]
     # Adapter les facteurs en mémoire sans réécrire le gel d’entrée.
     factors = {k: [v["skill"], v["tools"]] for k, v in design["arms"].items()}
     runtime = dict(plan, draft=dict(plan["draft"], arms=factors))
-    budget = UsageBudget(plan, LOT)
-    root = _root_path(args.output)
+    budget = UsageBudget(plan, cap_usd=j4b_v2_cost_cap_usd)
+    root = _root_path(output)
     root.mkdir(mode=0o700)
 
-    def post(path, body, timeout):
-        require(path == protocol.ENDPOINT, "invalid_endpoint")
-        return runner._exchange(HTTPConnection("127.0.0.1", port, timeout=timeout), body, monotonic() + timeout,
-                                {"Content-Type": "application/json"})
-
-    receipt: dict = dict(run_id=uuid4().hex, lot=LOT, synthetic=True, activated=False, authorizes_execution=False,
+    receipt: dict = dict(run_id=uuid4().hex, lot=LOT, synthetic=synthetic, activated=False,
+                         authorizes_execution=False, j4b_v2_cost_cap_usd=_json_number(budget.cap),
                          base_protocol_sha256=plan["protocol_sha256"], evaluator_sha256=design["evaluator_sha256"],
                          protocol_sha256=digest(design))
     rows, seen = [], set()
@@ -241,3 +272,30 @@ def loopback(args):
         runner._write(root, "observations", rows)
         runner._write(root, "result", receipt)
     return receipt
+
+
+def loopback(args):
+    """Exécution synthétique de J4b-v2 sur 127.0.0.1 uniquement."""
+    port = args.loopback_port
+    count(port, 65535, 1)
+
+    def post(path, body, timeout):
+        require(path == protocol.ENDPOINT, "invalid_endpoint")
+        return runner._exchange(HTTPConnection("127.0.0.1", port, timeout=timeout), body, monotonic() + timeout,
+                                {"Content-Type": "application/json"})
+
+    return _run(args.file, expected_sha256=args.expected_sha256, output=args.output,
+                skills={"S0": args.s0, "S1": args.s1}, post=post, synthetic=True,
+                j4b_v2_cost_cap_usd=getattr(args, "j4b_v2_cost_cap_usd", None))
+
+
+def run_authorized(path, *, approved_sha256, output, skills, post,
+                   j4b_v2_cost_cap_usd, approved_evaluator_sha256=None):
+    """Point d’entrée hors CLI pour exécution autorisée avec transport OpenRouter en mémoire.
+
+    post(chemin, corps JSON en octets, délai maximal en secondes) rend les octets d’une seule réponse,
+    par exemple via openrouter_post(api_key). Le plafond dédié j4b_v2_cost_cap_usd borne les cinq bras.
+    """
+    return _run(path, expected_sha256=approved_sha256, output=output, skills=skills, post=post,
+                synthetic=False, j4b_v2_cost_cap_usd=j4b_v2_cost_cap_usd,
+                approved_evaluator_sha256=approved_evaluator_sha256)
