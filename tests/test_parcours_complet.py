@@ -10668,6 +10668,146 @@ class ParcoursPersonnel(unittest.TestCase):
             self.assertEqual(inv1['report']['report_sha256'], item['report']['report_sha256'])
             self.assertIn('invalidated', item['report']['decision']['reason_codes'])
 
+        from contextlib import closing
+        from copy import deepcopy
+        import random
+        import sqlite3
+        from evaly_personal import store
+        from evaly_personal.codec import canonical, decode, digest, key
+
+        rng = random.Random(20270102)
+
+        def permute(value):
+            if isinstance(value, dict):
+                items = list(value.items())
+                rng.shuffle(items)
+                return {k: permute(v) for k, v in items}
+            if isinstance(value, list):
+                return [permute(item) for item in value]
+            return value
+
+        def table_counts(home):
+            db_path = home / store.DATABASE
+            with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+                return {
+                    table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+                    for table in ('origins', 'observations', 'receipts', 'revisions')
+                }
+
+        # Séquences mélangées déterministes natif/relais : convergence et idempotence après convergence.
+        for seq_idx in range(6):
+            self.home = self.root / f'mixed-{seq_idx}'
+            seq = ['native', 'relay'] + [rng.choice(('native', 'relay')) for _ in range(rng.randint(1, 6))]
+            rng.shuffle(seq)
+            seen, converged = set(), None
+            for step in seq:
+                res = self.command(*self.native) if step == 'native' else self.command('import', self.examples / 'relay.json')
+                seen.add(step)
+                if len(seen) == 2:
+                    if converged is None:
+                        converged = res
+                    else:
+                        self.assertEqual(converged['dossier'], res['dossier'])
+                        self.assertEqual(converged['revision'], res['revision'])
+                        self.assertEqual(converged['report']['report_sha256'], res['report']['report_sha256'])
+                        self.assertEqual(converged['report']['computed_at'], res['report']['computed_at'])
+                        self.assertEqual(converged['report']['inputs']['bundle_digests'],
+                                         res['report']['inputs']['bundle_digests'])
+            self.assertEqual((30, 0), (self.command('list')['observations'], self.command('list')['rejected']))
+            self.assertEqual(first['dossier'], converged['dossier'])
+
+        # 18 mutations déterministes sur le relais : refus et état SQLite rigoureusement inchangé.
+        self.home = self.root / 'atomic-mutations'
+        base = self.command(*self.native)
+        base_inv = self.command('list')
+        base_show = self.command('show', base['dossier'])
+        base_hist = self.command('history', base['dossier'])
+        base_counts = table_counts(self.home)
+        relay_template = json.loads((self.examples / 'relay.json').read_bytes())
+        expected_errors = {
+            'raw_trial_sha256': 'trial_conflict',
+            'evidence_sha256': 'projection_conflict',
+            'tool_calls': 'projection_conflict',
+            'origin_batch_sha256': 'batch_conflict',
+            'source_repetition': 'invalid_count',
+            'split': 'invalid',
+        }
+        fields = list(expected_errors)
+        for idx in range(18):
+            field = fields[idx % len(fields)]
+            trial_idx = rng.randrange(30)
+            mutated = deepcopy(relay_template)
+            row = mutated['trials'][trial_idx]
+            if field == 'raw_trial_sha256':
+                row['raw_trial_sha256'] = '0' * 64 if row['raw_trial_sha256'] != '0' * 64 else 'f' * 64
+            elif field == 'evidence_sha256':
+                row['evidence_sha256'] = '0' * 64 if row['evidence_sha256'] != '0' * 64 else 'b' * 64
+            elif field == 'tool_calls':
+                row['outcome']['tool_calls'] += 1
+            elif field == 'origin_batch_sha256':
+                mutated['origin']['origin_batch_sha256'] = 'e' * 64
+                mutated['origin']['relayed_by'][0]['relay_sha256'] = 'e' * 64
+            elif field == 'source_repetition':
+                row['source_repetition'] += 10
+                row['trial_logical_key'] = key(mutated['origin']['producer'], mutated['origin']['source_batch_id'],
+                                               row['case_id'], row['profile_id'], row['source_repetition'])
+            else:
+                row['split'] = 'holdout' if row['split'] == 'dev' else 'dev'
+            mutated_path = self.save(mutated, f'mutated-{idx}.json')
+            with self.subTest(idx=idx, field=field, trial_idx=trial_idx):
+                self.command('import', mutated_path, error=expected_errors[field])
+                self.assertEqual(base_inv, self.command('list'))
+                self.assertEqual(base_show, self.command('show', base['dossier']))
+                self.assertEqual(base_hist, self.command('history', base['dossier']))
+                self.assertEqual(base_counts, table_counts(self.home))
+
+        # 12 permutations récursives des clés sur sf/incident-handoff/v1 et aller-retour canonique.
+        incident_template = json.loads((self.examples / 'incident.json').read_bytes())
+        for idx in range(12):
+            doc = deepcopy(incident_template)
+            tag = f'perm-{idx}'
+            doc['handoff_id'] = tag
+            doc['incident']['incident_id'] = f'inc-{idx}'
+            doc['incident']['source_evidence_sha256'] = digest([tag, idx])
+            raw = canonical(doc)
+            self.assertEqual(raw, canonical(decode(raw)))
+            permuted = permute(doc)
+            self.assertEqual(raw, canonical(permuted))
+            self.assertEqual(digest(doc), digest(permuted))
+            orig_path = self.root / f'incident-orig-{idx}.json'
+            perm_path = self.root / f'incident-perm-{idx}.json'
+            orig_path.write_bytes(json.dumps(doc, ensure_ascii=False).encode('utf-8'))
+            perm_path.write_bytes(json.dumps(permuted, ensure_ascii=False).encode('utf-8'))
+            check_orig = self.command('check', orig_path)
+            check_perm = self.command('check', perm_path)
+            self.assertEqual(check_orig, check_perm)
+            self.assertEqual(digest(doc), check_orig['sha256'])
+
+        # Injectivité et déterminisme de codec.key sur 64 tuples distincts (quasi-collisions incluses).
+        tuples = [
+            ('ab', 'c', 'case-1', 'prof-1', 0),
+            ('a', 'bc', 'case-1', 'prof-1', 0),
+            ('get', 'batch-1', 'ab', 'c', 1),
+            ('get', 'batch-1', 'a', 'bc', 1),
+            ('get', 'batch-1', 'case-1', 'prof-1', 0),
+            ('get', 'batch-1', 'case-1', 'prof-1', 1),
+        ]
+        while len(tuples) < 64:
+            cand = (
+                rng.choice(('fleet', 'get')),
+                f'b-{rng.randrange(4)}',
+                f'c-{rng.randrange(8)}',
+                f'p-{rng.randrange(4)}',
+                rng.randrange(6),
+            )
+            if cand not in tuples:
+                tuples.append(cand)
+        keys = [key(*t) for t in tuples]
+        self.assertEqual(64, len(set(keys)))
+        for t, k in zip(tuples, keys, strict=True):
+            self.assertEqual(k, key(*t))
+            self.assertRegex(k, r'^[0-9a-f]{64}$')
+
 
 if __name__ == '__main__':
     unittest.main()
