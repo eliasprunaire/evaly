@@ -267,9 +267,48 @@ def verify_observations(db, doc, proof):
                 (r["case_id"], r["profile_id"], r["source_repetition"]), "invalid_observations")
 
 
+def _cell_state(item, causes, *, is_variant):
+    if item is None or item["status"] != "ok":
+        return "incomplete"
+    if is_variant and causes:
+        return "regression"
+    outcome = item["outcome"] or {}
+    if (item["critical"] is True
+            or (outcome.get("target_errors") or 0) > 0
+            or outcome.get("completed") is False
+            or outcome.get("clean") is False):
+        return "error"
+    return "ok"
+
+
+def _public_pairs(pairs):
+    result = []
+    for p in pairs:
+        b, v = p["baseline"], p["variant"]
+        result.append(dict(
+            pair=p["pair"],
+            scenario=p["scenario"],
+            split=p["split"],
+            repetition=p["repetition"],
+            target=p["target"],
+            witness=p["witness"],
+            baseline_status=b["status"] if b else "missing",
+            variant_status=v["status"] if v else "missing",
+            baseline_target_errors=b["outcome"]["target_errors"] if (b and b["outcome"]) else None,
+            variant_target_errors=v["outcome"]["target_errors"] if (v and v["outcome"]) else None,
+            baseline_cell=_cell_state(b, p["causes"], is_variant=False),
+            variant_cell=_cell_state(v, p["causes"], is_variant=True),
+            gain=p["gain"],
+            causes=list(p["causes"]),
+        ))
+    return result
+
+
 def public_receipt(payload):
-    return {k: payload[k] for k in ("dossier", "revision", "verified", "declared", "summary", "report",
-                                     "exportable", "export_blocker")}
+    receipt = {k: payload[k] for k in ("dossier", "revision", "verified", "declared", "summary", "report",
+                                       "exportable", "export_blocker")}
+    receipt["pairs"] = _public_pairs(payload["pairs"])
+    return receipt
 
 
 def history(db, dossier):

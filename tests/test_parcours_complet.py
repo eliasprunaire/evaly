@@ -9878,8 +9878,21 @@ class ParcoursPersonnel(unittest.TestCase):
         old = self.command('show', ref, '--revision', 1)
         self.assertTrue(old['historical'])
         self.assertEqual(first['report'], old['report'])
+        self.assertEqual(len(first['pairs']), len(old['pairs']))
+        self.assertEqual(first['pairs'], old['pairs'])
         self.assertEqual([2, 1], [r['revision'] for r in self.command('history', ref)])
         self.assertEqual(second['report'], self.command('export', ref))
+        self.assertEqual(first['report'], self.command('export', ref, '--revision', 1))
+        compact_old = self.root / 'rev1.html'
+        exported_old = self.command('export', ref, '--format', 't3', '--revision', 1, '--output', compact_old)
+        self.assertEqual(1, exported_old['revision'])
+        self.assertTrue(exported_old['historical'])
+        self.assertEqual(first['report']['report_sha256'], exported_old['report_sha256'])
+        html_old = compact_old.read_text(encoding='utf-8')
+        self.assertIn('Révision historique. Lecture seule.', html_old)
+        self.assertIn("default-src 'none'; style-src 'sha256-", html_old)
+        self.command('export', ref, '--format', 't3', '--revision', 0, '--output', compact_old, error='invalid_revision')
+        self.command('export', ref, '--format', 't3', '--revision', 99, '--output', compact_old, error='unknown_dossier')
         for field in ('losses', 'critical_variant', 'outcome_losses', 'judgment_losses', 'clean_losses'):
             report = self.sample('verdict')
             report['partitions']['dev'][field] = 1
